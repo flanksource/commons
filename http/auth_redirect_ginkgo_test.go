@@ -69,7 +69,7 @@ var _ = Describe("authenticated redirects", func() {
 })
 
 var _ = Describe("credential transport on the first request", func() {
-	DescribeTable("refuses cleartext credentials to a remote host before fetching them",
+	DescribeTable("refuses cleartext credentials to a remote host before fetching them and closes rejected request bodies",
 		func(auth, target, endpoint string, allowed bool) {
 			var credentialCalls int
 			client := NewClient()
@@ -98,7 +98,10 @@ var _ = Describe("credential transport on the first request", func() {
 				})
 			})
 
-			resp, err := client.R(context.Background()).Get(target)
+			body := &closeRecordingBody{Reader: strings.NewReader("example payload")}
+			req, err := stdhttp.NewRequest(stdhttp.MethodPost, target, body)
+			Expect(err).NotTo(HaveOccurred())
+			resp, err := client.RoundTrip(req)
 
 			if allowed {
 				Expect(err).NotTo(HaveOccurred())
@@ -108,6 +111,7 @@ var _ = Describe("credential transport on the first request", func() {
 				return
 			}
 			Expect(err).To(MatchError(ContainSubstring("sending credentials requires HTTPS except on loopback HTTP endpoints")))
+			Expect(body.closes).To(Equal(1))
 			Expect(credentialCalls).To(BeZero())
 			Expect(sent).To(BeEmpty())
 		},

@@ -76,6 +76,9 @@ func (t *awsSigv4RoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 		req.URL.Host = t.config.Endpoint
 	}
 	if !httppolicy.AllowsCredentials(req.URL) {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
 		return nil, fmt.Errorf("awssigv4: sending credentials requires HTTPS except on loopback HTTP endpoints (refusing %s)", req.URL.Redacted())
 	}
 

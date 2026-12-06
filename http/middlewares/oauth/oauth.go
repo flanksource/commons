@@ -88,6 +88,9 @@ func (t *oauthRoundTripper) trace(format string, args ...any) {
 func (t *oauthRoundTripper) RoundTripper(rt netHttp.RoundTripper) netHttp.RoundTripper {
 	return middlewares.RoundTripperFunc(func(ogRequest *netHttp.Request) (*netHttp.Response, error) {
 		if !httppolicy.AllowsCredentials(ogRequest.URL) {
+			if ogRequest.Body != nil {
+				_ = ogRequest.Body.Close()
+			}
 			return nil, fmt.Errorf("oauth: sending credentials requires HTTPS except on loopback HTTP endpoints (refusing %s)", ogRequest.URL.Redacted())
 		}
 		config := clientcredentials.Config{
