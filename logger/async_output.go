@@ -67,19 +67,39 @@ func (out *AsyncOutput) drain() {
 	var reported AsyncOutputStats
 	for record := range out.queue {
 		err := out.writeRecord(record)
-		out.mu.Lock()
-		out.stats.PendingRecords--
-		out.stats.PendingBytes -= len(record)
-		stats := out.stats
-		out.mu.Unlock()
+		stats := out.finishRecord(len(record))
 		if out.limits.RecoveryRecord != nil && err == nil && stats.PendingRecords == 0 &&
-			(stats.DroppedRecords != reported.DroppedRecords || stats.WriteErrors != reported.WriteErrors) {
+			(stats.DroppedRecords != reported.DroppedRecords || stats.WriteErrors != reported.WriteErrors) &&
+			out.reportRecovery(stats) {
 			reported = stats
-			if summary := out.limits.RecoveryRecord(stats); len(summary) != 0 {
-				_ = out.writeRecord(summary)
-			}
 		}
 	}
+}
+
+func (out *AsyncOutput) reportRecovery(stats AsyncOutputStats) bool {
+	record := out.limits.RecoveryRecord(stats)
+	if len(record) == 0 || len(record) > out.limits.MaxBytes {
+		return true
+	}
+	out.mu.Lock()
+	if out.stats.PendingRecords != 0 {
+		out.mu.Unlock()
+		return false
+	}
+	out.stats.PendingRecords++
+	out.stats.PendingBytes += len(record)
+	out.mu.Unlock()
+	err := out.writeRecord(record)
+	out.finishRecord(len(record))
+	return err == nil
+}
+
+func (out *AsyncOutput) finishRecord(size int) AsyncOutputStats {
+	out.mu.Lock()
+	defer out.mu.Unlock()
+	out.stats.PendingRecords--
+	out.stats.PendingBytes -= size
+	return out.stats
 }
 
 func (out *AsyncOutput) writeRecord(record []byte) error {

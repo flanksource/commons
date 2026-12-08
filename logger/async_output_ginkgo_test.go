@@ -75,7 +75,7 @@ var _ = ginkgo.Describe("Asynchronous log output", func() {
 		var reported AsyncOutputStats
 		const summary = "recovered with lost records\n"
 		output, err := NewAsyncOutput(sink, AsyncOutputOptions{
-			MaxRecords: 4, MaxBytes: 2 * len(secondLine),
+			MaxRecords: 4, MaxBytes: len(summary),
 			RecoveryRecord: func(stats AsyncOutputStats) []byte {
 				reported = stats
 				return []byte(summary)
@@ -94,5 +94,35 @@ var _ = ginkgo.Describe("Asynchronous log output", func() {
 			DroppedRecords: 1, WriteErrors: 1, LastError: sinkError.Error(),
 		}))
 		gomega.Expect(reported).To(gomega.Equal(output.Stats()))
+	})
+
+	ginkgo.It("counts a blocked recovery record against the writer's capacity", func(ctx ginkgo.SpecContext) {
+		started, release := make(chan struct{}), make(chan struct{})
+		const summary = "recovered\n"
+		sink := outputWriterFunc(func(p []byte) (int, error) {
+			if string(p) == summary {
+				close(started)
+				<-release
+			}
+			return len(p), nil
+		})
+		limits := AsyncOutputOptions{
+			MaxRecords: 1, MaxBytes: len(summary),
+			RecoveryRecord: func(AsyncOutputStats) []byte { return []byte(summary) },
+		}
+		output, err := NewAsyncOutput(sink, limits)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		ginkgo.DeferCleanup(func(ctx ginkgo.SpecContext) {
+			close(release)
+			gomega.Expect(output.Close(ctx)).To(gomega.Succeed())
+		})
+		oversized := bytes.Repeat([]byte(firstLine), 2)
+		gomega.Expect(output.Write(oversized)).To(gomega.Equal(len(oversized)))
+		gomega.Expect(output.Write([]byte(firstLine))).To(gomega.Equal(len(firstLine)))
+		gomega.Eventually(ctx, started).Should(gomega.BeClosed())
+		gomega.Expect(output.Write([]byte(firstLine))).To(gomega.Equal(len(firstLine)))
+		gomega.Expect(output.Stats()).To(gomega.Equal(AsyncOutputStats{
+			PendingRecords: 1, PendingBytes: len(summary), DroppedRecords: 2,
+		}))
 	})
 })
