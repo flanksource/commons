@@ -121,6 +121,10 @@ var _ = ginkgo.Describe("Flag Parsing", func() {
 		ginkgo.Entry("--json-logs -vvv --unknown-flag", []string{"--json-logs", "-vvv", "--unknown-flag"}, true, "3"),
 		ginkgo.Entry("run fixture.yaml -Phttp.log=all --json-logs", []string{"run", "fixture.yaml", "-Phttp.log=all", "--json-logs"}, true, ""),
 		ginkgo.Entry("-Xfoo=bar --json-logs -vv", []string{"-Xfoo=bar", "--json-logs", "-vv"}, true, "2"),
+		// A -toolexec wrapper sees the compiler's arguments, where a build ID can start with -v.
+		ginkgo.Entry("compiler build ID starting with -v", []string{"-buildid", "-vXif_ZtA8gCjfgtCKYa/-vXif_ZtA8gCjfgtCKYa"}, false, ""),
+		ginkgo.Entry("-version", []string{"-version"}, false, ""),
+		ginkgo.Entry("-v5x", []string{"-v5x"}, false, ""),
 	)
 })
 

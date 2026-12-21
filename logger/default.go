@@ -27,11 +27,18 @@ func (f *flagSet) Parse() error {
 	return f.parseArgs(os.Args[1:])
 }
 
+// verbosityCount matches -v, -vv, ...; verbosityLevel matches -v5 and -v=N.
+// Anything else starting with -v belongs to the host program, such as a
+// compiler build ID seen by a -toolexec wrapper.
+var (
+	verbosityCount = regexp.MustCompile(`^-v+$`)
+	verbosityLevel = regexp.MustCompile(`^-v(\d+|=[^=]+)$`)
+)
+
 // parseArgs scans the given args for logger-related flags.
 // This avoids pflag's UnknownFlags mode which can misparse
 // unknown short flags with values (e.g. -Pkey=val consuming subsequent args).
 func (f *flagSet) parseArgs(args []string) error {
-	re, _ := regexp.Compile("^-v+$")
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
@@ -41,14 +48,10 @@ func (f *flagSet) parseArgs(args []string) error {
 			f.color = false
 		case arg == "--report-caller":
 			f.reportCaller = true
-		case arg == "-v" || re.MatchString(arg):
+		case verbosityCount.MatchString(arg):
 			f.level = fmt.Sprintf("%d", len(arg)-1)
-		case strings.HasPrefix(arg, "-v") && !strings.Contains(arg, "-v-"):
-			if strings.Contains(arg, "=") {
-				f.level = arg[3:]
-			} else {
-				f.level = arg[2:]
-			}
+		case verbosityLevel.MatchString(arg):
+			f.level = strings.TrimPrefix(strings.TrimPrefix(arg, "-v"), "=")
 		case strings.HasPrefix(arg, "--log-level="):
 			f.level = strings.TrimPrefix(arg, "--log-level=")
 		case arg == "--log-level" && i+1 < len(args):
