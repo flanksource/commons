@@ -5,25 +5,42 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/flanksource/commons/collections"
 	"github.com/samber/lo"
 )
 
+// CommonRedactedHeaders are case-insensitive patterns for headers that carry
+// credentials. Every HTTP logger and HAR capture redacts them.
 var CommonRedactedHeaders = []string{
-	"Authorization*", "Bearer*", "Session*", "*SessionId*", "*Sessid*", "*Cookie", "*Token", "*-Secret", "*-Key",
+	"*Authorization*", "Bearer*", "Session*", "*SessionId*", "*Sessid*", "*Cookie", "*Token", "*-Secret", "*-Key", "*ApiKey",
 	"Password", "Passwd", "Pwd",
+}
+
+// SensitivePaths are the URL paths whose bodies carry credentials under keys that
+// do not identify them as such, as a Kubernetes secret's data does. HTTP loggers
+// and HAR captures record these requests without their bodies.
+var SensitivePaths = []*regexp.Regexp{
+	regexp.MustCompile(`/api/v1/(watch/)?(namespaces/[^/]+/)?secrets(/|$)`),
+	regexp.MustCompile(`/apis/[^/]+/[^/]+/(watch/)?(namespaces/[^/]+/)?connections(/|$)`),
+	regexp.MustCompile(`/api/v1/namespaces/[^/]+/serviceaccounts/[^/]+/token$`),
+}
+
+// IsSensitivePath reports whether the bodies exchanged on a URL path are credentials.
+func IsSensitivePath(path string) bool {
+	return slices.ContainsFunc(SensitivePaths, func(pattern *regexp.Regexp) bool { return pattern.MatchString(path) })
 }
 
 // SensitiveKeys are substrings that mark a body/query key as a secret. "sessionid"
 // and "sessid" cover the common session identifiers (JSESSIONID, PHPSESSID,
 // ASP.NET_SessionId, x-sessionid) without redacting unrelated "session*" fields.
-var SensitiveKeys = []string{"user", "pass", "secret", "key", "token", "username", "password", "authorization", "sessionid", "sessid"}
+var SensitiveKeys = []string{"user", "pass", "secret", "key", "token", "username", "password", "authorization", "sessionid", "sessid", "credential", "signature", "assertion"}
 
 var NonSensitiveKeys = []string{"token_type", "grant_type"}
 
-var inlineSecretPattern = regexp.MustCompile(`(?i)(["']?)([a-z0-9_.-]*(?:user|pass|secret|key|token|sessionid|sessid|authorization)[a-z0-9_.-]*)(["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&}]+)`)
+var inlineSecretPattern = regexp.MustCompile(`(?i)(["']?)([a-z0-9_.-]*(?:user|pass|secret|key|token|sessionid|sessid|authorization|credential|signature)[a-z0-9_.-]*)(["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&}]+)`)
 var inlineAuthorizationPattern = regexp.MustCompile(`(?i)\b(authorization)(\s*[:=]\s*)([A-Za-z]+)\s+([^\s,;]+)`)
 
 func IsSensitiveKey(v string) bool {
@@ -54,7 +71,7 @@ func IsSensitiveLogKey(v string) bool {
 	}
 	for _, part := range strings.FieldsFunc(v, func(r rune) bool { return r == '_' || r == '-' || r == '.' }) {
 		switch part {
-		case "authorization", "key", "pass", "passwd", "password", "pwd", "secret", "sessid", "sessionid", "token":
+		case "authorization", "credential", "key", "pass", "passwd", "password", "pwd", "secret", "sessid", "sessionid", "signature", "token":
 			return true
 		}
 	}
@@ -157,7 +174,7 @@ func StripSecrets(text string) string {
 		return ""
 	}
 	if uri, ok := parseAbsoluteURL(text); ok {
-		redactURLQuery(uri)
+		uri.RawQuery = redactQuery(uri.RawQuery, IsSensitiveLogKey)
 		return uri.Redacted()
 	}
 
@@ -175,24 +192,6 @@ func StripSecrets(text string) string {
 func parseAbsoluteURL(text string) (*url.URL, bool) {
 	uri, err := url.Parse(text)
 	return uri, err == nil && uri.Scheme != "" && uri.Host != ""
-}
-
-func redactURLQuery(uri *url.URL) {
-	values := uri.Query()
-	changed := false
-	for key, vals := range values {
-		if !IsSensitiveLogKey(key) {
-			continue
-		}
-		for i, v := range vals {
-			vals[i] = PrintableSecret(v)
-		}
-		values[key] = vals
-		changed = true
-	}
-	if changed {
-		uri.RawQuery = values.Encode()
-	}
 }
 
 func redactSensitiveLine(line string) (string, bool) {

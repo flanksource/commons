@@ -9,6 +9,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"sort"
 	"strings"
@@ -89,7 +90,9 @@ func (p *printer) printRequest(req *http.Request) {
 		p.maybeOnReady()
 	}
 	if p.logger.RequestBody && req.Body != nil {
-		p.printRequestBody(req)
+		if !p.hideBody(req) {
+			p.printRequestBody(req)
+		}
 		p.maybeOnReady()
 	}
 }
@@ -103,7 +106,12 @@ func (p *printer) printRequestInfo(req *http.Request) {
 	p.printf("%s %s\n",
 		p.format(color.FgBlue, color.Bold, req.Method),
 		p.format(color.FgYellow, req.URL.Path))
-	for key, values := range req.URL.Query() {
+	redacted, err := url.Parse(redactor.URL(req.URL.String()))
+	if err != nil {
+		p.printf("* cannot print query: %s\n", p.format(color.FgRed, err.Error()))
+		return
+	}
+	for key, values := range redacted.Query() {
 		p.printf("  %s: %s\n",
 			p.format(color.FgBlue, key),
 			p.format(color.FgYellow, strings.Join(values, ",")))
@@ -122,7 +130,7 @@ func (p *printer) checkFilter(req *http.Request) (skip bool) {
 	}
 	ok, err := safeFilter(filter, req)
 	if err != nil {
-		p.printf("* cannot filter request: %s: %s\n", p.format(color.FgBlue, fmt.Sprintf("%s %s", req.Method, req.URL)), p.format(color.FgRed, err.Error()))
+		p.printf("* cannot filter request: %s: %s\n", p.format(color.FgBlue, fmt.Sprintf("%s %s", req.Method, redactor.URL(req.URL.String()))), p.format(color.FgRed, redactor.Text(err.Error())))
 		return false // never filter out the request if the filter errored
 	}
 	return ok
@@ -137,7 +145,8 @@ func safeFilter(filter Filter, req *http.Request) (skip bool, err error) {
 	return filter(req)
 }
 
-func (p *printer) printResponse(resp *http.Response) {
+// printResponse prints the response to req, which may be nil when unknown.
+func (p *printer) printResponse(req *http.Request, resp *http.Response) {
 	if resp == nil {
 		p.printf("< %s\n", p.format(color.FgRed, "error: null response"))
 		p.maybeOnReady()
@@ -148,9 +157,23 @@ func (p *printer) printResponse(resp *http.Response) {
 		p.maybeOnReady()
 	}
 	if p.logger.ResponseBody && resp.Body != nil && (resp.Request == nil || resp.Request.Method != http.MethodHead) {
-		p.printResponseBodyOut(resp)
+		if !p.hideBody(req, resp.Request) {
+			p.printResponseBodyOut(resp)
+		}
 		p.maybeOnReady()
 	}
+}
+
+// hideBody reports whether any of the requests an exchange is known by, before
+// and after redirects, is on a path whose bodies are credentials.
+func (p *printer) hideBody(requests ...*http.Request) bool {
+	for _, req := range requests {
+		if req != nil && req.URL != nil && redactor.Path(req.URL.Path) {
+			p.println("* body hidden: this path serves credentials")
+			return true
+		}
+	}
+	return false
 }
 
 func (p *printer) checkBodyFiltered(h http.Header) (skip bool, err error) {
@@ -490,7 +513,7 @@ func (p *printer) printServerResponse(req *http.Request, rec *responseRecorder) 
 		// and other stuff (Date). It would be interesting to show them here too (either as default or opt-in).
 		p.printResponseHeader(req.Proto, fmt.Sprintf("%d %s", rec.statusCode, http.StatusText(rec.statusCode)), rec.Header())
 	}
-	if !p.logger.ResponseBody || rec.size == 0 {
+	if !p.logger.ResponseBody || rec.size == 0 || p.hideBody(req) {
 		return
 	}
 	skip, err := p.checkBodyFiltered(rec.Header())
@@ -530,6 +553,7 @@ func (p *printer) printBodyReader(contentType string, r io.Reader) {
 		p.println("* body contains binary data")
 		return
 	}
+	body = []byte(redactor.Body(mediatype, string(body)))
 	for _, f := range p.logger.Formatters {
 		if ok := p.safeBodyMatch(f, mediatype); !ok {
 			continue
@@ -576,7 +600,7 @@ func (p *printer) format(s ...interface{}) string {
 func (p *printer) printHeaders(prefix rune, h http.Header) {
 	if !p.logger.SkipSanitize {
 		h = header.Sanitize(header.DefaultSanitizers, h)
-		h = sanitizeRedactedHeaders(h, p.logger.RedactedHeaders)
+		h = redactHeaders(h, p.logger.RedactedHeaders)
 	}
 
 	longest, sorted := sortHeaderKeys(h, p.logger.cloneSkipHeader())
@@ -595,21 +619,17 @@ func (p *printer) printHeaders(prefix rune, h http.Header) {
 	}
 }
 
-func sanitizeRedactedHeaders(h http.Header, patterns []string) http.Header {
-	if len(patterns) == 0 {
-		return h
-	}
-
+func redactHeaders(h http.Header, patterns []string) http.Header {
 	out := h.Clone()
 	for key, values := range out {
-		if !matchHeaderPattern(key, patterns...) {
-			continue
+		sensitive := redactor.Header(key) || matchHeaderPattern(key, patterns...)
+		for i, value := range values {
+			if sensitive {
+				values[i] = redactHeaderValue(key, value)
+			} else if strings.Contains(value, "://") {
+				values[i] = redactor.Text(value)
+			}
 		}
-		redacted := make([]string, 0, len(values))
-		for _, value := range values {
-			redacted = append(redacted, redactHeaderValue(value))
-		}
-		out[key] = redacted
 	}
 	return out
 }
@@ -642,11 +662,14 @@ func matchHeaderPattern(item string, patterns ...string) bool {
 	return false
 }
 
-func redactHeaderValue(value string) string {
+// redactHeaderValue keeps the scheme of an authorization header; the first word
+// of any other header may be part of the credential.
+func redactHeaderValue(key, value string) string {
 	if value == "" {
 		return ""
 	}
-	if scheme, credential, ok := strings.Cut(value, " "); ok && credential != "" {
+	scheme, credential, ok := strings.Cut(value, " ")
+	if ok && credential != "" && strings.Contains(strings.ToLower(key), "authorization") {
 		return scheme + " " + strings.Repeat("█", 8)
 	}
 	return strings.Repeat("█", 8)
@@ -698,7 +721,7 @@ func (p *printer) printRequestHeader(req *http.Request) {
 
 	p.printf("%s %s%s\n",
 		p.format(color.FgBlue, color.Bold, req.Method),
-		p.format(color.FgYellow, uri),
+		p.format(color.FgYellow, redactor.URL(uri)),
 		proto)
 	p.printHeaders('>', addRequestHeaders(req))
 	p.println()
