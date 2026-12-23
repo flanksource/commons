@@ -13,23 +13,32 @@ import (
 	"github.com/flanksource/commons/logger/httpretty"
 )
 
-const jsonString = `"(?:[^"\\]|\\.)*(?:"|\\?$)`
+const (
+	jsonString = `"(?:[^"\\]|\\.)*(?:"|\\?$)`
+	xmlCDATA   = `<!\[CDATA\[.*?(?:\]\]>|$)`
+)
 
 var (
 	urlPattern = regexp.MustCompile(`(?i)\bhttps?://[^\s"'<>]+`)
 
-	// jsonPairPattern matches a key with a string, string array or number value.
-	// The value may be cut off by the end of the text, as bodies are logged up
-	// to a size limit.
-	jsonPairPattern = regexp.MustCompile(`(?s)"((?:[^"\\]|\\.)*)"(\s*:\s*)(` + jsonString +
-		`|\[(?:\s*` + jsonString + `\s*,?)+\s*\]?|-?\d[\d.eE+-]*)`)
+	// jsonValuePattern matches a key with a string, string array or number value,
+	// or else a lone string such as an array element. The value may be cut off by
+	// the end of the text, as bodies are logged up to a size limit.
+	jsonValuePattern = regexp.MustCompile(`(?s)"((?:[^"\\]|\\.)*)"(\s*:\s*)(` + jsonString +
+		`|\[(?:\s*` + jsonString + `\s*,?)+\s*\]?|-?\d[\d.eE+-]*)|` + jsonString)
 
 	// assertionPattern matches a SAML or JWT assertion in plain text. It is a
 	// credential on the wire but an ordinary word in a log, so StripSecrets
 	// leaves it alone.
 	assertionPattern = regexp.MustCompile(`(?i)([a-z0-9_.-]*assertion["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&}]+)`)
 
-	xmlElementPattern = regexp.MustCompile(`<([\w:.-]+)((?:\s[^<>]*)?)>([^<]+)`)
+	// xmlElementPattern matches an opening tag's name and attributes, and the
+	// character data that follows it. Either may be cut off by the end of the text.
+	xmlElementPattern = regexp.MustCompile(`(?s)<([\w:.-]+)((?:\s(?:"[^"<]*(?:"|$)|'[^'<]*(?:'|$)|[^<>])*)?)(>|$)((?:` + xmlCDATA + `|[^<]+)*)`)
+
+	xmlAttributePattern = regexp.MustCompile(`([\w:.-]+)(\s*=\s*)("[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s"']+)`)
+
+	xmlTextPattern = regexp.MustCompile(`(?s)` + xmlCDATA + `|[^<]+`)
 )
 
 func init() {
@@ -74,7 +83,11 @@ func redactURL(raw string) string {
 	if err != nil {
 		return "[redacted: invalid URL]"
 	}
-	uri.RawQuery = redactQuery(uri.RawQuery, isSensitiveHTTPKey)
+	query := redactQuery(uri.RawQuery, isSensitiveHTTPKey)
+	if query == uri.RawQuery && uri.User == nil {
+		return raw
+	}
+	uri.RawQuery = query
 	return uri.Redacted()
 }
 
@@ -103,23 +116,79 @@ func redactQuery(raw string, sensitive func(key string) bool) string {
 }
 
 func redactXMLText(text string) string {
-	return xmlElementPattern.ReplaceAllStringFunc(text, func(match string) string {
-		parts := xmlElementPattern.FindStringSubmatch(match)
-		value := html.UnescapeString(parts[3])
+	var out strings.Builder
+	end := 0
+	// Matching a tag again on its own could split it differently, as the pattern
+	// treats the end of the text as the end of a truncated body.
+	for _, m := range xmlElementPattern.FindAllStringSubmatchIndex(text, -1) {
+		name := text[m[2]:m[3]]
+		out.WriteString(text[end:m[3]])
+		out.WriteString(redactXMLAttributes(text[m[4]:m[5]]))
+		out.WriteString(text[m[6]:m[7]])
+		out.WriteString(redactXMLContent(name, text[m[8]:m[9]]))
+		end = m[1]
+	}
+	return out.String() + text[end:]
+}
+
+func redactXMLAttributes(attributes string) string {
+	return xmlAttributePattern.ReplaceAllStringFunc(attributes, func(match string) string {
+		parts := xmlAttributePattern.FindStringSubmatch(match)
+		value := html.UnescapeString(strings.Trim(parts[3], `"'`))
 		redacted := redactURLs(value)
-		if isSensitiveHTTPKey(parts[1]) && strings.TrimSpace(value) != "" {
-			redacted = PrintableSecret(strings.TrimSpace(value))
+		if isSensitiveHTTPKey(parts[1]) {
+			redacted = PrintableSecret(value)
 		}
 		if redacted == value {
 			return match
 		}
-		return "<" + parts[1] + parts[2] + ">" + html.EscapeString(redacted)
+		return parts[1] + parts[2] + `"` + html.EscapeString(redacted) + `"`
 	})
 }
 
+// redactXMLContent redacts the character data of an element, which mixes escaped
+// text and CDATA sections.
+func redactXMLContent(name, content string) string {
+	if isSensitiveHTTPKey(name) {
+		value := strings.TrimSpace(xmlTextPattern.ReplaceAllStringFunc(content, func(chunk string) string {
+			if data, _, ok := cutCDATA(chunk); ok {
+				return data
+			}
+			return html.UnescapeString(chunk)
+		}))
+		if value == "" {
+			return content
+		}
+		return html.EscapeString(PrintableSecret(value))
+	}
+	return xmlTextPattern.ReplaceAllStringFunc(content, func(chunk string) string {
+		if data, terminator, ok := cutCDATA(chunk); ok {
+			return "<![CDATA[" + redactHTTPBody("", data) + terminator
+		}
+		value := html.UnescapeString(chunk)
+		if redacted := redactURLs(value); redacted != value {
+			return html.EscapeString(redacted)
+		}
+		return chunk
+	})
+}
+
+// cutCDATA returns the content of a CDATA section and its terminator, which is
+// empty when the section is cut off by the end of the text.
+func cutCDATA(chunk string) (data, terminator string, ok bool) {
+	data, ok = strings.CutPrefix(chunk, "<![CDATA[")
+	if trimmed, terminated := strings.CutSuffix(data, "]]>"); ok && terminated {
+		return trimmed, "]]>", true
+	}
+	return data, "", ok
+}
+
 func redactJSONText(text string) string {
-	return jsonPairPattern.ReplaceAllStringFunc(text, func(match string) string {
-		parts := jsonPairPattern.FindStringSubmatch(match)
+	return jsonValuePattern.ReplaceAllStringFunc(text, func(match string) string {
+		parts := jsonValuePattern.FindStringSubmatch(match)
+		if parts[2] == "" {
+			return redactJSONValue(false, match)
+		}
 		return `"` + parts[1] + `"` + parts[2] + redactJSONValue(isSensitiveJSONKey(parts[1]), parts[3])
 	})
 }
@@ -135,7 +204,7 @@ func redactJSONValue(sensitive bool, value string) string {
 	if !strings.HasPrefix(value, `"`) {
 		switch {
 		case !sensitive:
-			return value
+			return redactJSONText(value)
 		case strings.HasPrefix(value, "["):
 			return `["****"]`
 		}
