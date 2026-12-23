@@ -40,6 +40,8 @@ func redactHeaders(h http.Header, patterns []string) http.Header {
 		for i, value := range values {
 			if sensitive {
 				values[i] = redactHeaderValue(key, value)
+			} else if key == "Location" || key == "Content-Location" || key == "Referer" {
+				values[i] = redactor.URL(value)
 			} else if strings.Contains(value, "://") {
 				values[i] = redactor.Text(value)
 			}

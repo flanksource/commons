@@ -110,7 +110,7 @@ func buildRequest(req *http.Request, cfg HARConfig) Request {
 
 // hidesBody reports whether a request is on a path whose bodies are credentials.
 func hidesBody(req *http.Request, cfg HARConfig) bool {
-	return !cfg.CaptureSensitive && req.URL != nil && logger.IsSensitivePath(req.URL.Path)
+	return !cfg.CaptureSensitive && req != nil && req.URL != nil && logger.IsSensitivePath(req.URL.Path)
 }
 
 // RedactRequest projects URL, query values and headers through the HAR redaction policy.
@@ -137,7 +137,7 @@ func buildResponse(req *http.Request, resp *http.Response, cfg HARConfig) (Respo
 	}
 
 	ct := resp.Header.Get("Content-Type")
-	if resp.Body == nil || hidesBody(req, cfg) || (!shouldCapture(ct, cfg.CaptureContentTypes) && resp.StatusCode < 400) {
+	if resp.Body == nil || hidesBody(req, cfg) || hidesBody(resp.Request, cfg) || (!shouldCapture(ct, cfg.CaptureContentTypes) && resp.StatusCode < 400) {
 		return har, nil
 	}
 	body, restored := readBody(resp.Body, cfg.MaxBodySize, resp.ContentLength)
