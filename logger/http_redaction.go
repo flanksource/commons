@@ -15,7 +15,14 @@ import (
 
 const (
 	jsonString = `"(?:[^"\\]|\\.)*(?:"|\\?$)`
-	xmlCDATA   = `<!\[CDATA\[.*?(?:\]\]>|$)`
+
+	// xmlSection matches a CDATA section, comment or processing instruction, none
+	// of which ends the character data of the element it is in.
+	xmlSection = `<!\[CDATA\[.*?(?:\]\]>|$)|<!--.*?(?:-->|$)|<\?.*?(?:\?>|$)`
+
+	// maxXMLSectionDepth bounds the rescans of markup nested in sections, which
+	// would otherwise be quadratic in the size of the body.
+	maxXMLSectionDepth = 4
 )
 
 var (
@@ -32,13 +39,16 @@ var (
 	// leaves it alone.
 	assertionPattern = regexp.MustCompile(`(?i)([a-z0-9_.-]*assertion["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&}]+)`)
 
+	// signaturePattern matches the signature of a presigned URL that does not parse.
+	signaturePattern = regexp.MustCompile(`(?i)([?&]sig=)[^\s&#"'<>]+`)
+
 	// xmlElementPattern matches an opening tag's name and attributes, and the
 	// character data that follows it. Either may be cut off by the end of the text.
-	xmlElementPattern = regexp.MustCompile(`(?s)<([\w:.-]+)((?:\s(?:"[^"<]*(?:"|$)|'[^'<]*(?:'|$)|[^<>])*)?)(>|$)((?:` + xmlCDATA + `|[^<]+)*)`)
+	xmlElementPattern = regexp.MustCompile(`(?s)<([\w:.-]+)((?:\s(?:"[^"<]*(?:"|$)|'[^'<]*(?:'|$)|[^<>])*)?)(>|$)((?:` + xmlSection + `|[^<]+)*)`)
 
 	xmlAttributePattern = regexp.MustCompile(`([\w:.-]+)(\s*=\s*)("[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s"']+)`)
 
-	xmlTextPattern = regexp.MustCompile(`(?s)` + xmlCDATA + `|[^<]+`)
+	xmlTextPattern = regexp.MustCompile(`(?s)` + xmlSection + `|[^<]+`)
 )
 
 func init() {
@@ -56,7 +66,8 @@ func isSensitiveHTTPKey(key string) bool {
 }
 
 func redactHTTPText(text string) string {
-	return assertionPattern.ReplaceAllString(StripSecrets(redactURLs(text)), "${1}****")
+	text = assertionPattern.ReplaceAllString(StripSecrets(redactURLs(text)), "${1}****")
+	return signaturePattern.ReplaceAllString(text, "${1}****")
 }
 
 // redactHTTPBody detects JSON and XML from the content, as the credential
@@ -66,7 +77,7 @@ func redactHTTPBody(mediatype, body string) string {
 	case strings.HasPrefix(trimmed, "{"), strings.HasPrefix(trimmed, "["):
 		return redactJSONText(body)
 	case strings.HasPrefix(trimmed, "<"):
-		return redactXMLText(body)
+		return redactXMLText(body, 0)
 	case mediatype == "application/x-www-form-urlencoded":
 		return redactQuery(body, isSensitiveHTTPKey)
 	default:
@@ -115,7 +126,8 @@ func redactQuery(raw string, sensitive func(key string) bool) string {
 	return strings.Join(pairs, "&")
 }
 
-func redactXMLText(text string) string {
+// redactXMLText redacts markup that is nested in depth sections.
+func redactXMLText(text string, depth int) string {
 	var out strings.Builder
 	end := 0
 	// Matching a tag again on its own could split it differently, as the pattern
@@ -125,7 +137,7 @@ func redactXMLText(text string) string {
 		out.WriteString(text[end:m[3]])
 		out.WriteString(redactXMLAttributes(text[m[4]:m[5]]))
 		out.WriteString(text[m[6]:m[7]])
-		out.WriteString(redactXMLContent(name, text[m[8]:m[9]]))
+		out.WriteString(redactXMLContent(name, text[m[8]:m[9]], depth))
 		end = m[1]
 	}
 	return out.String() + text[end:]
@@ -147,11 +159,11 @@ func redactXMLAttributes(attributes string) string {
 }
 
 // redactXMLContent redacts the character data of an element, which mixes escaped
-// text and CDATA sections.
-func redactXMLContent(name, content string) string {
+// text and sections.
+func redactXMLContent(name, content string, depth int) string {
 	if isSensitiveHTTPKey(name) {
 		value := strings.TrimSpace(xmlTextPattern.ReplaceAllStringFunc(content, func(chunk string) string {
-			if data, _, ok := cutCDATA(chunk); ok {
+			if _, data, _, ok := cutXMLSection(chunk); ok {
 				return data
 			}
 			return html.UnescapeString(chunk)
@@ -162,8 +174,8 @@ func redactXMLContent(name, content string) string {
 		return html.EscapeString(PrintableSecret(value))
 	}
 	return xmlTextPattern.ReplaceAllStringFunc(content, func(chunk string) string {
-		if data, terminator, ok := cutCDATA(chunk); ok {
-			return "<![CDATA[" + redactHTTPBody("", data) + terminator
+		if opener, data, terminator, ok := cutXMLSection(chunk); ok {
+			return opener + redactXMLSection(data, depth) + terminator
 		}
 		value := html.UnescapeString(chunk)
 		if redacted := redactURLs(value); redacted != value {
@@ -173,14 +185,36 @@ func redactXMLContent(name, content string) string {
 	})
 }
 
-// cutCDATA returns the content of a CDATA section and its terminator, which is
-// empty when the section is cut off by the end of the text.
-func cutCDATA(chunk string) (data, terminator string, ok bool) {
-	data, ok = strings.CutPrefix(chunk, "<![CDATA[")
-	if trimmed, terminated := strings.CutSuffix(data, "]]>"); ok && terminated {
-		return trimmed, "]]>", true
+// redactXMLSection redacts the content of a section, which may mix markup with
+// JSON or text. Markup goes before text, whose rules could consume part of a tag.
+func redactXMLSection(data string, depth int) string {
+	if depth == maxXMLSectionDepth {
+		return "****"
 	}
-	return data, "", ok
+	switch trimmed := strings.TrimSpace(data); {
+	case strings.HasPrefix(trimmed, "<"):
+		return redactXMLText(data, depth+1)
+	case strings.HasPrefix(trimmed, "{"), strings.HasPrefix(trimmed, "["):
+		return redactXMLText(redactJSONText(data), depth+1)
+	default:
+		return redactHTTPText(redactXMLText(data, depth+1))
+	}
+}
+
+// cutXMLSection splits a section into its delimiters and content. The terminator
+// is empty when the section is cut off by the end of the text.
+func cutXMLSection(chunk string) (opener, data, terminator string, ok bool) {
+	for _, section := range [][2]string{{"<![CDATA[", "]]>"}, {"<!--", "-->"}, {"<?", "?>"}} {
+		data, ok := strings.CutPrefix(chunk, section[0])
+		if !ok {
+			continue
+		}
+		if trimmed, terminated := strings.CutSuffix(data, section[1]); terminated {
+			return section[0], trimmed, section[1], true
+		}
+		return section[0], data, "", true
+	}
+	return "", "", "", false
 }
 
 func redactJSONText(text string) string {

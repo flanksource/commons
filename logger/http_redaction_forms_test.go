@@ -54,6 +54,7 @@ var _ = Describe("credentials in less obvious forms", func() {
 	},
 		Entry("with a signature", "/callback?page=2&sig="+fakeSecretKey, "/callback?page=2&sig="),
 		Entry("that does not parse", "/callback%zz?page=2&token="+fakeSecretKey, "/callback%zz?page=2&token="),
+		Entry("that does not parse, with a signature", "/callback%zz?SIG="+fakeSecretKey+"&page=2", "/callback%zz?SIG=****&page=2"),
 		Entry("without a credential", `"Not?A Brand";v="8"`, `"Not?A Brand";v="8"`),
 	)
 
@@ -76,13 +77,21 @@ var _ = Describe("credentials in less obvious forms", func() {
 	)
 
 	DescribeTable("masks credentials in XML", func(body, want string) {
-		Expect(redactXMLText(body)).To(Equal(want))
+		Expect(redactXMLText(body, 0)).To(Equal(want))
 	},
 		Entry("CDATA", `<SessionToken><![CDATA[demo-secret]]></SessionToken>`, `<SessionToken>****t</SessionToken>`),
 		Entry("CDATA surrounded by text", "<SessionToken>\n a<![CDATA[demo<secret]]>b\n</SessionToken>", `<SessionToken>****b</SessionToken>`),
 		Entry("truncated CDATA", `<SessionToken><![CDATA[demo-secret`, `<SessionToken>****t`),
 		Entry("XML in the CDATA of another element", `<Result><![CDATA[<Token>demo-secret</Token><Name>kept</Name>]]></Result>`, `<Result><![CDATA[<Token>****t</Token><Name>kept</Name>]]></Result>`),
 		Entry("harmless CDATA", `<Name><![CDATA[a < b]]></Name>`, `<Name><![CDATA[a < b]]></Name>`),
+		Entry("text after a comment", `<Token>abc<!-- x -->demo-secret</Token>`, `<Token>a****et</Token>`),
+		Entry("text after a processing instruction", `<Token>abc<?x y?>demo-secret</Token>`, `<Token>a****et</Token>`),
+		Entry("only a comment", `<Token><!--demo-secret--></Token>`, `<Token>****t</Token>`),
+		Entry("truncated comment", `<Token>abc<!--demo-secret`, `<Token>****t`),
+		Entry("element in the comment of another element", `<Name>kept<!-- old <Token>demo-secret</Token> --></Name>`, `<Name>kept<!-- old <Token>****t</Token> --></Name>`),
+		Entry("element in a conditional comment", `<head><!--[if IE]><Token>demo-secret</Token><![endif]--></head>`, `<head><!--[if IE]><Token>****t</Token><![endif]--></head>`),
+		Entry("element after text in CDATA", `<Result><![CDATA[note <Token>demo-secret</Token>]]></Result>`, `<Result><![CDATA[note <Token>****t</Token>]]></Result>`),
+		Entry("CDATA nested past the limit", strings.Repeat("<a><![CDATA[", 4096)+"demo-secret", strings.Repeat("<a><![CDATA[", maxXMLSectionDepth+1)+"****"),
 		Entry("attribute", `<Credentials token="demo-secret" region='kept'>visible</Credentials>`, `<Credentials token="****t" region='kept'>v****</Credentials>`),
 		Entry("attribute containing >", `<User token='demo>secret'>visible</User>`, `<User token="****t">visible</User>`),
 		Entry("attribute of an empty element", `<User token="demo-secret"/>`, `<User token="****t"/>`),
