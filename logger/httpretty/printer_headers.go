@@ -3,6 +3,7 @@ package httpretty
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"slices"
 	"sort"
 	"strings"
@@ -42,8 +43,10 @@ func redactHeaders(h http.Header, patterns []string) http.Header {
 				values[i] = redactHeaderValue(key, value)
 			} else if key == "Location" || key == "Content-Location" || key == "Referer" {
 				values[i] = redactor.URL(value)
-			} else if strings.Contains(value, "://") {
+			} else if _, err := url.Parse(value); strings.Contains(value, "://") || (err != nil && strings.Contains(value, "?")) {
 				values[i] = redactor.Text(value)
+			} else if strings.Contains(value, "?") {
+				values[i] = redactor.URL(value)
 			}
 		}
 	}

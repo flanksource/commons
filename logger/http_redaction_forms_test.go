@@ -47,6 +47,51 @@ var _ = Describe("credentials in less obvious forms", func() {
 		Entry("relative path", "callback?page=2&token="+fakeSecretKey),
 	)
 
+	DescribeTable("masks a relative URL in any header", func(value, want string) {
+		output := dumpExchange(loggedExchange{path: "/", response: "ok", headers: http.Header{"X-Forwarded-Uri": {value}}})
+		Expect(output).ToNot(ContainSubstring(fakeSecretKey))
+		Expect(output).To(ContainSubstring(want))
+	},
+		Entry("with a signature", "/callback?page=2&sig="+fakeSecretKey, "/callback?page=2&sig="),
+		Entry("that does not parse", "/callback%zz?page=2&token="+fakeSecretKey, "/callback%zz?page=2&token="),
+		Entry("without a credential", `"Not?A Brand";v="8"`, `"Not?A Brand";v="8"`),
+	)
+
+	DescribeTable("masks an assertion in HTTP text", func(text, want string) {
+		Expect(redactHTTPText(text)).To(Equal(want))
+	},
+		Entry("standalone", "assertion="+fakeSecretKey, "assertion=****"),
+		Entry("inline", "status=ok client_assertion="+fakeSecretKey+" page=2", "status=ok client_assertion=**** page=2"),
+		Entry("URL query", "GET https://example.com/?assertion="+fakeSecretKey+"&page=2", "GET https://example.com/?assertion=****&page=2"),
+	)
+
+	DescribeTable("masks credentials in JSON array strings", func(body, want string) {
+		Expect(redactJSONText(body)).To(Equal(want))
+	},
+		Entry("URL", `{"links":["https://example.com/?token=demo-secret", "kept"]}`, `{"links":["https://example.com/?token=%2A%2A%2A%2At", "kept"]}`),
+		Entry("embedded JSON", `{"events":["{\"token\":\"demo-secret\",\"name\":\"kept\"}"]}`, `{"events":["{\"token\":\"****t\",\"name\":\"kept\"}"]}`),
+		Entry("mixed element types", `{"links":[1,null,"https://example.com/?token=demo-secret"]}`, `{"links":[1,null,"https://example.com/?token=%2A%2A%2A%2At"]}`),
+		Entry("top-level array", `["https://example.com/?token=demo-secret"]`, `["https://example.com/?token=%2A%2A%2A%2At"]`),
+		Entry("truncated", `{"links":["kept","https://example.com/?token=demo-secret`, `{"links":["kept","https://example.com/?token=%2A%2A%2A%2At"`),
+	)
+
+	DescribeTable("masks credentials in XML", func(body, want string) {
+		Expect(redactXMLText(body)).To(Equal(want))
+	},
+		Entry("CDATA", `<SessionToken><![CDATA[demo-secret]]></SessionToken>`, `<SessionToken>****t</SessionToken>`),
+		Entry("CDATA surrounded by text", "<SessionToken>\n a<![CDATA[demo<secret]]>b\n</SessionToken>", `<SessionToken>****b</SessionToken>`),
+		Entry("truncated CDATA", `<SessionToken><![CDATA[demo-secret`, `<SessionToken>****t`),
+		Entry("XML in the CDATA of another element", `<Result><![CDATA[<Token>demo-secret</Token><Name>kept</Name>]]></Result>`, `<Result><![CDATA[<Token>****t</Token><Name>kept</Name>]]></Result>`),
+		Entry("harmless CDATA", `<Name><![CDATA[a < b]]></Name>`, `<Name><![CDATA[a < b]]></Name>`),
+		Entry("attribute", `<Credentials token="demo-secret" region='kept'>visible</Credentials>`, `<Credentials token="****t" region='kept'>v****</Credentials>`),
+		Entry("attribute containing >", `<User token='demo>secret'>visible</User>`, `<User token="****t">visible</User>`),
+		Entry("attribute of an empty element", `<User token="demo-secret"/>`, `<User token="****t"/>`),
+		Entry("attribute holding a URL", `<Link href="https://example.com/?a=1&amp;token=demo-secret"/>`, `<Link href="https://example.com/?a=1&amp;token=%2A%2A%2A%2At"/>`),
+		Entry("truncated attribute", `<User token="demo>secret`, `<User token="****t"`),
+		Entry("attribute and text", `<Token key="demo-secret">demo-secret</Token>`, `<Token key="****t">****t</Token>`),
+		Entry("stray quote in a tag", `<Token title=it's>demo-secret</Token>`, `<Token title=it's>****t</Token>`),
+	)
+
 	DescribeTable("masks credentials that a body filter reports", func(filter httpretty.BodyFilter) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = io.WriteString(w, "response body")
