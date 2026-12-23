@@ -5,14 +5,31 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/flanksource/commons/collections"
 )
 
+// CommonRedactedHeaders are case-insensitive patterns for headers that carry
+// credentials. Every HTTP logger and HAR capture redacts them.
 var CommonRedactedHeaders = []string{
-	"Authorization*", "Proxy-Authorization", "Bearer*", "Session*", "*SessionId*", "*Sessid*", "*Cookie", "*Token", "*-Secret", "*-Key",
+	"*Authorization*", "Bearer*", "Session*", "*SessionId*", "*Sessid*", "*Cookie", "*Token", "*-Secret", "*-Key", "*ApiKey",
 	"Password", "Passwd", "Pwd",
+}
+
+// SensitivePaths are the URL paths whose bodies carry credentials under keys that
+// do not identify them as such, as a Kubernetes secret's data does. HTTP loggers
+// and HAR captures record these requests without their bodies.
+var SensitivePaths = []*regexp.Regexp{
+	regexp.MustCompile(`/api/v1/(watch/)?(namespaces/[^/]+/)?secrets(/|$)`),
+	regexp.MustCompile(`/apis/[^/]+/[^/]+/(watch/)?(namespaces/[^/]+/)?connections(/|$)`),
+	regexp.MustCompile(`/api/v1/namespaces/[^/]+/serviceaccounts/[^/]+/token$`),
+}
+
+// IsSensitivePath reports whether the bodies exchanged on a URL path are credentials.
+func IsSensitivePath(path string) bool {
+	return slices.ContainsFunc(SensitivePaths, func(pattern *regexp.Regexp) bool { return pattern.MatchString(path) })
 }
 
 // SensitiveKeys are substrings that mark a body/query key as a secret. "sessionid"
@@ -27,7 +44,7 @@ var CommonRedactedHeaders = []string{
 // "token", "key", or "authorization", all of which are still matched. The
 // paired-credential form "username" remains, so basic-auth style dumps are
 // unchanged.
-var SensitiveKeys = []string{"pass", "secret", "key", "token", "username", "password", "authorization", "sessionid", "sessid"}
+var SensitiveKeys = []string{"pass", "secret", "key", "token", "username", "password", "authorization", "sessionid", "sessid", "credential", "signature", "assertion"}
 
 // NonSensitiveKeys names keys that must never be redacted even though they
 // contain a sensitive substring. Matching is exact (case-insensitive) rather
@@ -68,7 +85,7 @@ func isNonSensitiveKey(v string) bool {
 	return false
 }
 
-var inlineSecretPattern = regexp.MustCompile(`(?i)(["']?)([a-z0-9_.-]*(?:user|pass|secret|key|token|sessionid|sessid|authorization)[a-z0-9_.-]*)(["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&}]+)`)
+var inlineSecretPattern = regexp.MustCompile(`(?i)(["']?)([a-z0-9_.-]*(?:user|pass|secret|key|token|sessionid|sessid|authorization|credential|signature)[a-z0-9_.-]*)(["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&}]+)`)
 var inlineAuthorizationPattern = regexp.MustCompile(`(?i)\b(authorization)(\s*[:=]\s*)([A-Za-z]+)\s+([^\s,;]+)`)
 
 // inlineKeyValuePattern matches any key/value pair, so caller-supplied
@@ -99,7 +116,7 @@ func IsSensitiveLogKey(v string) bool {
 	}
 	for _, part := range strings.FieldsFunc(v, func(r rune) bool { return r == '_' || r == '-' || r == '.' }) {
 		switch part {
-		case "authorization", "key", "pass", "passwd", "password", "pwd", "secret", "sessid", "sessionid", "token":
+		case "authorization", "credential", "key", "pass", "passwd", "password", "pwd", "secret", "sessid", "sessionid", "signature", "token":
 			return true
 		}
 	}
@@ -207,7 +224,7 @@ func StripSecrets(text string, extraKeys ...string) string {
 		return ""
 	}
 	if uri, ok := parseAbsoluteURL(text); ok {
-		redactURLQuery(uri, extraKeys)
+		uri.RawQuery = redactQuery(uri.RawQuery, func(key string) bool { return matchesSensitiveKey(key, extraKeys) })
 		return uri.Redacted()
 	}
 
@@ -253,24 +270,6 @@ func foldSensitiveKey(key string) string {
 func parseAbsoluteURL(text string) (*url.URL, bool) {
 	uri, err := url.Parse(text)
 	return uri, err == nil && uri.Scheme != "" && uri.Host != ""
-}
-
-func redactURLQuery(uri *url.URL, extraKeys []string) {
-	values := uri.Query()
-	changed := false
-	for key, vals := range values {
-		if !matchesSensitiveKey(key, extraKeys) {
-			continue
-		}
-		for i, v := range vals {
-			vals[i] = PrintableSecret(v)
-		}
-		values[key] = vals
-		changed = true
-	}
-	if changed {
-		uri.RawQuery = values.Encode()
-	}
 }
 
 func redactSensitiveLine(line string, extraKeys []string) (string, bool) {

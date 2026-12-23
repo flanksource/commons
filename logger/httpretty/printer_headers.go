@@ -14,7 +14,7 @@ import (
 func (p *printer) printHeaders(prefix rune, h http.Header) {
 	if !p.logger.SkipSanitize {
 		h = header.Sanitize(header.DefaultSanitizers, h)
-		h = sanitizeRedactedHeaders(h, p.logger.RedactedHeaders)
+		h = redactHeaders(h, p.logger.RedactedHeaders)
 	}
 
 	longest, sorted := sortHeaderKeys(h, p.logger.cloneSkipHeader())
@@ -33,21 +33,17 @@ func (p *printer) printHeaders(prefix rune, h http.Header) {
 	}
 }
 
-func sanitizeRedactedHeaders(h http.Header, patterns []string) http.Header {
-	if len(patterns) == 0 {
-		return h
-	}
-
+func redactHeaders(h http.Header, patterns []string) http.Header {
 	out := h.Clone()
 	for key, values := range out {
-		if !matchHeaderPattern(key, patterns...) {
-			continue
+		sensitive := redactor.Header(key) || matchHeaderPattern(key, patterns...)
+		for i, value := range values {
+			if sensitive {
+				values[i] = redactHeaderValue(key, value)
+			} else if strings.Contains(value, "://") {
+				values[i] = redactor.Text(value)
+			}
 		}
-		redacted := make([]string, 0, len(values))
-		for _, value := range values {
-			redacted = append(redacted, redactHeaderValue(value))
-		}
-		out[key] = redacted
 	}
 	return out
 }
@@ -80,11 +76,14 @@ func matchHeaderPattern(item string, patterns ...string) bool {
 	return false
 }
 
-func redactHeaderValue(value string) string {
+// redactHeaderValue keeps the scheme of an authorization header; the first word
+// of any other header may be part of the credential.
+func redactHeaderValue(key, value string) string {
 	if value == "" {
 		return ""
 	}
-	if scheme, credential, ok := strings.Cut(value, " "); ok && credential != "" {
+	scheme, credential, ok := strings.Cut(value, " ")
+	if ok && credential != "" && strings.Contains(strings.ToLower(key), "authorization") {
 		return scheme + " " + strings.Repeat("█", 8)
 	}
 	return strings.Repeat("█", 8)
@@ -136,7 +135,7 @@ func (p *printer) printRequestHeader(req *http.Request) {
 
 	p.printf("%s %s%s\n",
 		p.format(color.FgBlue, color.Bold, req.Method),
-		p.format(color.FgYellow, uri),
+		p.format(color.FgYellow, redactor.URL(uri)),
 		proto)
 	p.printHeaders('>', addRequestHeaders(req))
 	p.println()

@@ -1,4 +1,4 @@
-package httpretty
+package httpretty_test
 
 import (
 	"bytes"
@@ -6,6 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	_ "github.com/flanksource/commons/logger" // registers the redaction rules
+	. "github.com/flanksource/commons/logger/httpretty"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
