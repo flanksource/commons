@@ -180,7 +180,7 @@ func (p *printer) checkBodyFiltered(h http.Header) (skip bool, err error) {
 	if f := p.logger.getBodyFilter(); f != nil {
 		defer func() {
 			if e := recover(); e != nil {
-				p.printf("* panic while filtering body: %v\n", e)
+				p.printf("* panic while filtering body: %s\n", redactor.Text(fmt.Sprint(e)))
 			}
 		}()
 		return f(h)
@@ -194,7 +194,7 @@ func (p *printer) printResponseBodyOut(resp *http.Response) {
 	}
 	skip, err := p.checkBodyFiltered(resp.Header)
 	if err != nil {
-		p.printf("* %s\n", p.format(color.FgRed, "error on response body filter: ", err.Error()))
+		p.printf("* %s\n", p.format(color.FgRed, "error on response body filter: ", redactor.Text(err.Error())))
 	}
 	if skip {
 		return
@@ -518,7 +518,7 @@ func (p *printer) printServerResponse(req *http.Request, rec *responseRecorder) 
 	}
 	skip, err := p.checkBodyFiltered(rec.Header())
 	if err != nil {
-		p.printf("* %s\n", p.format(color.FgRed, "error on response body filter: ", err.Error()))
+		p.printf("* %s\n", p.format(color.FgRed, "error on response body filter: ", redactor.Text(err.Error())))
 	}
 	if skip {
 		return
@@ -626,6 +626,8 @@ func redactHeaders(h http.Header, patterns []string) http.Header {
 		for i, value := range values {
 			if sensitive {
 				values[i] = redactHeaderValue(key, value)
+			} else if key == "Location" || key == "Content-Location" || key == "Referer" {
+				values[i] = redactor.URL(value)
 			} else if strings.Contains(value, "://") {
 				values[i] = redactor.Text(value)
 			}
@@ -755,7 +757,7 @@ func (p *printer) printRequestBody(req *http.Request) {
 	}
 	skip, err := p.checkBodyFiltered(req.Header)
 	if err != nil {
-		p.printf("* %s\n", p.format(color.FgRed, "error on request body filter: ", err.Error()))
+		p.printf("* %s\n", p.format(color.FgRed, "error on request body filter: ", redactor.Text(err.Error())))
 	}
 	if skip {
 		return
