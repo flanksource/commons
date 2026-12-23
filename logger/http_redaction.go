@@ -24,6 +24,11 @@ var (
 	jsonPairPattern = regexp.MustCompile(`(?s)"((?:[^"\\]|\\.)*)"(\s*:\s*)(` + jsonString +
 		`|\[(?:\s*` + jsonString + `\s*,?)+\s*\]?|-?\d[\d.eE+-]*)`)
 
+	// assertionPattern matches a SAML or JWT assertion in plain text. It is a
+	// credential on the wire but an ordinary word in a log, so StripSecrets
+	// leaves it alone.
+	assertionPattern = regexp.MustCompile(`(?i)([a-z0-9_.-]*assertion["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&}]+)`)
+
 	xmlElementPattern = regexp.MustCompile(`<([\w:.-]+)((?:\s[^<>]*)?)>([^<]+)`)
 )
 
@@ -42,7 +47,7 @@ func isSensitiveHTTPKey(key string) bool {
 }
 
 func redactHTTPText(text string) string {
-	return StripSecrets(redactURLs(text))
+	return assertionPattern.ReplaceAllString(StripSecrets(redactURLs(text)), "${1}****")
 }
 
 // redactHTTPBody detects JSON and XML from the content, as the credential
@@ -115,8 +120,15 @@ func redactXMLText(text string) string {
 func redactJSONText(text string) string {
 	return jsonPairPattern.ReplaceAllStringFunc(text, func(match string) string {
 		parts := jsonPairPattern.FindStringSubmatch(match)
-		return `"` + parts[1] + `"` + parts[2] + redactJSONValue(isSensitiveHTTPKey(parts[1]), parts[3])
+		return `"` + parts[1] + `"` + parts[2] + redactJSONValue(isSensitiveJSONKey(parts[1]), parts[3])
 	})
+}
+
+// isSensitiveJSONKey classifies a key by its decoded spelling; one that does not
+// decode is treated as sensitive.
+func isSensitiveJSONKey(raw string) bool {
+	key, err := decodeJSONString(`"` + raw + `"`)
+	return err != nil || isSensitiveHTTPKey(key)
 }
 
 func redactJSONValue(sensitive bool, value string) string {
@@ -133,7 +145,7 @@ func redactJSONValue(sensitive bool, value string) string {
 	if err != nil {
 		return `"****"`
 	}
-	redacted := decoded
+	var redacted string
 	if sensitive {
 		redacted = PrintableSecret(decoded)
 	} else if trimmed := strings.TrimSpace(decoded); strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
