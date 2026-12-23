@@ -45,7 +45,7 @@ func capture(req *http.Request, next http.RoundTripper, cfg HARConfig, handler f
 	entry.Time = waitMs
 
 	if resp != nil {
-		entry.Response = buildResponse(resp, cfg)
+		entry.Response = buildResponse(req, resp, cfg)
 	}
 
 	handler(entry)
@@ -57,7 +57,7 @@ func CaptureRedirect(req *http.Request, resp *http.Response, cfg HARConfig) *Ent
 	return &Entry{
 		StartedDateTime: time.Now().UTC().Format(time.RFC3339),
 		Request:         buildRequest(req, cfg),
-		Response:        buildResponse(resp, cfg),
+		Response:        buildResponse(req, resp, cfg),
 	}
 }
 
@@ -74,7 +74,7 @@ func buildRequest(req *http.Request, cfg HARConfig) Request {
 	}
 
 	ct := req.Header.Get("Content-Type")
-	if req.Body != nil && shouldCapture(ct, cfg.CaptureContentTypes) {
+	if req.Body != nil && !hidesBody(req, cfg) && shouldCapture(ct, cfg.CaptureContentTypes) {
 		body, restored := readBody(req.Body, cfg.MaxBodySize)
 		req.Body = restored
 		har.BodySize = int64(len(body.raw))
@@ -87,7 +87,21 @@ func buildRequest(req *http.Request, cfg HARConfig) Request {
 	return har
 }
 
-func buildResponse(resp *http.Response, cfg HARConfig) Response {
+// hidesBody reports whether a request is on a path whose bodies are credentials.
+func hidesBody(req *http.Request, cfg HARConfig) bool {
+	return !cfg.CaptureSensitive && req != nil && req.URL != nil && logger.IsSensitivePath(req.URL.Path)
+}
+
+// RedactRequest projects URL, query values and headers through the HAR redaction policy.
+func RedactRequest(address *url.URL, headers http.Header, cfg HARConfig) Request {
+	request := Request{URL: harURL(address, cfg), Headers: harHeaders(headers, cfg), QueryString: []QueryString{}}
+	if address != nil {
+		request.QueryString = harQueryString(address.Query(), cfg)
+	}
+	return request
+}
+
+func buildResponse(req *http.Request, resp *http.Response, cfg HARConfig) Response {
 	har := Response{
 		Status:      resp.StatusCode,
 		StatusText:  resp.Status,
@@ -100,7 +114,7 @@ func buildResponse(resp *http.Response, cfg HARConfig) Response {
 	}
 
 	ct := resp.Header.Get("Content-Type")
-	if resp.Body != nil && (shouldCapture(ct, cfg.CaptureContentTypes) || resp.StatusCode >= 400) {
+	if resp.Body != nil && !hidesBody(req, cfg) && !hidesBody(resp.Request, cfg) && (shouldCapture(ct, cfg.CaptureContentTypes) || resp.StatusCode >= 400) {
 		body, restored := readBody(resp.Body, cfg.MaxBodySize)
 		resp.Body = restored
 		har.BodySize = body.totalSize

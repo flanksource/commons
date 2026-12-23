@@ -115,10 +115,11 @@ type Logger struct {
 	ResponseBody bool
 
 	// SkipSanitize bypasses sanitizing headers containing credentials (such as Authorization).
+	// URLs, bodies and errors are redacted regardless.
 	SkipSanitize bool
 
-	// RedactedHeaders contains additional header names or wildcard patterns
-	// whose values should be printed redacted.
+	// RedactedHeaders contains header names or wildcard patterns whose values
+	// should be printed redacted, in addition to those of the Redactor.
 	RedactedHeaders []string
 
 	// Auth set to print OAuth / AWSSigned requests with redacted Authorization header and additional information about the signature.
@@ -302,7 +303,7 @@ func (r roundTripper) RoundTrip(req *http.Request) (resp *http.Response, err err
 	if ok && transport.Proxy != nil {
 		proxyUrl, err := transport.Proxy(req)
 		if proxyUrl != nil && err == nil {
-			p.printf("* Using proxy: %s\n", p.format(color.FgBlue, proxyUrl.String()))
+			p.printf("* Using proxy: %s\n", p.format(color.FgBlue, redactor.URL(proxyUrl.String())))
 		}
 	}
 	if ok && transport.TLSClientConfig != nil {
@@ -320,7 +321,7 @@ func (r roundTripper) RoundTrip(req *http.Request) (resp *http.Response, err err
 	p.printRequest(req)
 	defer func() {
 		if err != nil {
-			p.printf("* %s\n", p.format(color.FgRed, err.Error()))
+			p.printf("* %s\n", p.format(color.FgRed, redactor.Text(err.Error())))
 			if resp == nil {
 				return
 			}
@@ -329,7 +330,7 @@ func (r roundTripper) RoundTrip(req *http.Request) (resp *http.Response, err err
 			p.printTLSInfo(resp.TLS, false)
 			p.printTLSServer(req.Host, resp.TLS)
 		}
-		p.printResponse(resp)
+		p.printResponse(req, resp)
 	}()
 	return tripper.RoundTrip(req)
 }
@@ -392,7 +393,7 @@ func (l *Logger) PrintRequest(req *http.Request) {
 // PrintResponse prints a response.
 func (l *Logger) PrintResponse(resp *http.Response) {
 	var p = printer{logger: l}
-	p.printResponse(resp)
+	p.printResponse(nil, resp)
 }
 
 // JSONFormatter helps you read unreadable JSON documents.

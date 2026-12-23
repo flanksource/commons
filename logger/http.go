@@ -7,12 +7,14 @@ import (
 	"github.com/flanksource/commons/properties"
 )
 
+// SensitiveHeaders are the headers HTTP loggers omit entirely. It is not a
+// redaction list: CommonRedactedHeaders decides what is redacted when printed.
 var SensitiveHeaders = []string{
 	"Authorization",
 	"Set-Cookie",
 	"Cookie",
 	"Proxy-Authorization",
-	"Cookie",
+	"X-Amz-Security-Token",
 }
 
 // NewHttpLogger creates an HTTP logger that logs at predefined levels.
