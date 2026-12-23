@@ -33,12 +33,14 @@ func (redactedJSONFormatter) Format(w io.Writer, src []byte) error {
 	return err
 }
 
+// SensitiveHeaders are the headers HTTP loggers omit entirely. It is not a
+// redaction list: CommonRedactedHeaders decides what is redacted when printed.
 var SensitiveHeaders = []string{
 	"Authorization",
 	"Set-Cookie",
 	"Cookie",
 	"Proxy-Authorization",
-	"Cookie",
+	"X-Amz-Security-Token",
 }
 
 const (

@@ -66,7 +66,7 @@ func capture(req *http.Request, next http.RoundTripper, cfg HARConfig, record re
 	var bodyErr error
 	if resp != nil {
 		receiveStart := time.Now()
-		entry.Response, bodyErr = buildResponse(resp, cfg)
+		entry.Response, bodyErr = buildResponse(req, resp, cfg)
 		entry.Timings.Receive = millis(time.Since(receiveStart))
 	}
 	entry.Time = entry.Timings.Wait + entry.Timings.Receive
@@ -95,7 +95,7 @@ func buildRequest(req *http.Request, cfg HARConfig) Request {
 	har.Cookies, har.HeadersSize, har.BodySize = []Cookie{}, -1, -1
 
 	ct := req.Header.Get("Content-Type")
-	if req.Body != nil && shouldCapture(ct, cfg.CaptureContentTypes) {
+	if req.Body != nil && !hidesBody(req, cfg) && shouldCapture(ct, cfg.CaptureContentTypes) {
 		body, restored := readBody(req.Body, cfg.MaxBodySize, req.ContentLength)
 		req.Body = restored
 		har.BodySize = body.totalSize
@@ -106,6 +106,11 @@ func buildRequest(req *http.Request, cfg HARConfig) Request {
 	}
 
 	return har
+}
+
+// hidesBody reports whether a request is on a path whose bodies are credentials.
+func hidesBody(req *http.Request, cfg HARConfig) bool {
+	return !cfg.CaptureSensitive && req.URL != nil && logger.IsSensitivePath(req.URL.Path)
 }
 
 // RedactRequest projects URL, query values and headers through the HAR redaction policy.
@@ -119,7 +124,7 @@ func RedactRequest(address *url.URL, headers http.Header, cfg HARConfig) Request
 
 // buildResponse captures the response and returns the error the body read hit,
 // which the caller will also see when it reads the replayed body.
-func buildResponse(resp *http.Response, cfg HARConfig) (Response, error) {
+func buildResponse(req *http.Request, resp *http.Response, cfg HARConfig) (Response, error) {
 	har := Response{
 		Status:      resp.StatusCode,
 		StatusText:  http.StatusText(resp.StatusCode),
@@ -132,7 +137,7 @@ func buildResponse(resp *http.Response, cfg HARConfig) (Response, error) {
 	}
 
 	ct := resp.Header.Get("Content-Type")
-	if resp.Body == nil || (!shouldCapture(ct, cfg.CaptureContentTypes) && resp.StatusCode < 400) {
+	if resp.Body == nil || hidesBody(req, cfg) || (!shouldCapture(ct, cfg.CaptureContentTypes) && resp.StatusCode < 400) {
 		return har, nil
 	}
 	body, restored := readBody(resp.Body, cfg.MaxBodySize, resp.ContentLength)
