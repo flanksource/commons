@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -100,15 +101,32 @@ func (w WorkloadIdentity) Token(ctx context.Context, scope string) (*oauth2.Toke
 	return postForm(ctx, w.HTTPClient, w.Authority, w.TenantID, form)
 }
 
+// postForm sends form, which has a secret or an assertion, to the authority alone.
 func postForm(ctx context.Context, client *http.Client, authority, tenant string, form url.Values) (*oauth2.Token, error) {
-	endpoint := fmt.Sprintf("%s/%s/oauth2/v2.0/token", authorityOrDefault(authority), url.PathEscape(tenant))
+	authority = authorityOrDefault(authority)
+	if !secureAuthority(authority) {
+		return nil, errors.New("invalid Azure AD authority: want an https URL without credentials or a query")
+	}
+	endpoint := fmt.Sprintf("%s/%s/oauth2/v2.0/token", authority, url.PathEscape(tenant))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
-	return doTokenRequest(client, req)
+	direct := *httpClientOrDefault(client)
+	direct.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return doTokenRequest(&direct, req)
+}
+
+// secureAuthority reports whether authority is https, or on this machine.
+func secureAuthority(authority string) bool {
+	u, err := url.Parse(authority)
+	if err != nil || u.Host == "" || u.User != nil || strings.ContainsAny(authority, "?#") {
+		return false
+	}
+	ip := net.ParseIP(u.Hostname())
+	return u.Scheme == "https" || u.Scheme == "http" && (u.Hostname() == "localhost" || ip != nil && ip.IsLoopback())
 }
 
 // requireEnv returns the values of names, or an error listing every unset one.
