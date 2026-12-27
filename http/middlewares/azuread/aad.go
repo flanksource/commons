@@ -125,8 +125,9 @@ func secureAuthority(authority string) bool {
 	if err != nil || u.Host == "" || u.User != nil || strings.ContainsAny(authority, "?#") {
 		return false
 	}
-	ip := net.ParseIP(u.Hostname())
-	return u.Scheme == "https" || u.Scheme == "http" && (u.Hostname() == "localhost" || ip != nil && ip.IsLoopback())
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	ip := net.ParseIP(host)
+	return u.Scheme == "https" || u.Scheme == "http" && (host == "localhost" || ip != nil && ip.IsLoopback())
 }
 
 // requireEnv returns the values of names, or an error listing every unset one.

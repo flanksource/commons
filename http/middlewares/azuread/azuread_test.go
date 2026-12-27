@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -86,6 +87,13 @@ var _ = Describe("ClientSecret", func() {
 			Expect(err).To(MatchError(ContainSubstring("https")), authority)
 			Expect(err.Error()).NotTo(ContainSubstring("hidden"))
 		}
+	})
+
+	It("takes this machine by any spelling of its name", func() {
+		srv := newAADServer(200, `{"access_token":"tok","expires_in":3599}`)
+		_, port, _ := strings.Cut(strings.TrimPrefix(srv.URL, "http://"), ":")
+		_, err := azuread.ClientSecret{TenantID: "t", ClientID: "c", ClientSecret: "s", Authority: "http://LOCALHOST:" + port}.Token(context.Background(), vaultScope)
+		Expect(err).NotTo(HaveOccurred())
 	})
 
 	It("surfaces the AAD error and error_description", func() {
