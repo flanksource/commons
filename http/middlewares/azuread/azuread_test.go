@@ -67,6 +67,27 @@ var _ = Describe("ClientSecret", func() {
 		}))
 	})
 
+	It("sends the secret to no other machine over http, and follows no redirect with it", func() {
+		elsewhere := newAADServer(200, `{"access_token":"tok","expires_in":3599}`)
+		redirecting := httptest.NewServer(http.RedirectHandler(elsewhere.URL, http.StatusTemporaryRedirect))
+		DeferCleanup(redirecting.Close)
+		for _, client := range []*http.Client{nil, {}} {
+			_, err := azuread.ClientSecret{TenantID: "t", ClientID: "c", ClientSecret: "s", Authority: redirecting.URL, HTTPClient: client}.
+				Token(context.Background(), vaultScope)
+			Expect(err).To(MatchError(ContainSubstring("HTTP 307")))
+			if client != nil {
+				Expect(client.CheckRedirect).To(BeNil())
+			}
+		}
+		Expect(elsewhere.forms).To(BeEmpty())
+
+		for _, authority := range []string{"http://login.example.com", "http://127.0.0.1@login.example.com", "login.example.com", "https://login.example.com?sig=hidden"} {
+			_, err := azuread.ClientSecret{TenantID: "t", ClientID: "c", ClientSecret: "s", Authority: authority}.Token(context.Background(), vaultScope)
+			Expect(err).To(MatchError(ContainSubstring("https")), authority)
+			Expect(err.Error()).NotTo(ContainSubstring("hidden"))
+		}
+	})
+
 	It("surfaces the AAD error and error_description", func() {
 		srv := newAADServer(401, `{"error":"invalid_client","error_description":"AADSTS7000215: Invalid client secret"}`)
 
