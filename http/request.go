@@ -40,6 +40,8 @@ type Request struct {
 	bodyBuffered  bool
 	headers       http.Header
 	queryParams   url.Values
+	// original is the request that a RoundTripper was given, and nil otherwise.
+	original *http.Request
 }
 
 func (r *Request) GetHeaders() map[string]string {

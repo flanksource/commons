@@ -225,9 +225,9 @@ func (c *Client) RoundTrip(r *http.Request) (*http.Response, error) {
 		url:           r.URL,
 		body:          r.Body,
 		headers:       r.Header,
-		queryParams:   r.URL.Query(),
 		retryConfig:   c.retryConfig,
 		retryStrategy: c.retryStrategy,
+		original:      r,
 	}
 
 	resp, err := c.roundTrip(req)
@@ -975,8 +975,14 @@ func (c *Client) roundTrip(r *Request) (resp *Response, err error) {
 	req.Header = c.headers.Clone()
 	// add/overwrite them with headers from the request
 	for k, v := range r.headers.Clone() {
-		for _, vv := range v {
-			req.Header.Set(k, vv)
+		if len(v) > 0 {
+			req.Header[http.CanonicalHeaderKey(k)] = v
+		}
+	}
+	if original := r.original; original != nil {
+		req.ContentLength, req.GetBody = original.ContentLength, original.GetBody
+		if original.Host != "" && original.Host != original.URL.Host {
+			req.Host = original.Host
 		}
 	}
 
