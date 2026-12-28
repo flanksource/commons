@@ -217,6 +217,11 @@ type Client struct {
 
 // RoundTrip implements http.RoundTripper.
 func (c *Client) RoundTrip(r *http.Request) (*http.Response, error) {
+	for _, name := range []string{"Authorization", "Proxy-Authorization"} {
+		if len(r.Header.Values(name)) > 1 {
+			return nil, fmt.Errorf("the request has more than one %s header, and only one can count", name)
+		}
+	}
 	// Convert http.Request to our custom Request type
 	req := &Request{
 		ctx:           r.Context(),
@@ -979,16 +984,18 @@ func (c *Client) roundTrip(r *Request) (resp *Response, err error) {
 			req.Header[http.CanonicalHeaderKey(k)] = v
 		}
 	}
-	if original := r.original; original != nil {
-		req.ContentLength, req.GetBody = original.ContentLength, original.GetBody
-		if original.Host != "" && original.Host != original.URL.Host {
-			req.Host = original.Host
-		}
-	}
 
 	if h := req.Header.Get("Host"); h != "" {
 		req.Host = h
 		req.Header.Del("Host")
+	}
+	if original := r.original; original != nil {
+		// Without GetBody, a redirect that would send the body again is for whoever
+		// uses this client as a transport to follow.
+		req.ContentLength = original.ContentLength
+		if original.Host != "" && original.Host != original.URL.Host {
+			req.Host = original.Host
+		}
 	}
 
 	if req.Header.Get("User-Agent") == "" {
