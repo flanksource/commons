@@ -468,7 +468,8 @@ type Secret struct {
 func (s *Secret) Get(key string) (string, error) {
 	args := []string{"get", "secret", s.name, "-n", s.namespace,
 		"-o", fmt.Sprintf("jsonpath={.data.%s}", key)}
-	s.lastResult = s.runCommand("kubectl", args...)
+	// Quiet, so the secret's value is not printed.
+	s.lastResult = s.helm.runner.RunCommandQuiet("kubectl", args...)
 	if s.lastResult.Err != nil {
 		return "", s.lastResult.Err
 	}
@@ -569,14 +570,14 @@ func (h *HelmChart) createPasswordSecret() error {
 
 	h.runner.Printf(colorYellow, colorBold, "Creating password secret: %s", h.passwordSecret)
 
-	// Create the secret
-	result := h.runner.RunCommand("kubectl", "create", "secret", "generic", h.passwordSecret,
+	// Create the secret quietly: both the arguments and the output hold the password.
+	result := h.runner.RunCommandQuiet("kubectl", "create", "secret", "generic", h.passwordSecret,
 		"--from-literal=password="+password,
 		"-n", h.namespace,
 		"--dry-run=client", "-o", "yaml")
 
 	if result.Err != nil {
-		return fmt.Errorf("failed to generate secret yaml: %s", result.String())
+		return fmt.Errorf("failed to generate secret yaml: %w: %s", result.Err, result.Stderr)
 	}
 
 	// Apply the secret
@@ -595,7 +596,7 @@ func (h *HelmChart) createPasswordSecret() error {
 		"secretKey":      "password",
 	}
 
-	h.runner.Printf(colorGray, "", "Secret created with password: %s", password)
+	h.runner.Printf(colorGray, "", "Secret created: %s", h.passwordSecret)
 	return nil
 }
 
@@ -629,10 +630,6 @@ func (p *Pod) runCommand(name string, args ...string) CommandResult {
 
 func (s *StatefulSet) runCommand(name string, args ...string) CommandResult {
 	return s.helm.runner.RunCommand(name, args...)
-}
-
-func (sec *Secret) runCommand(name string, args ...string) CommandResult {
-	return sec.helm.runner.RunCommand(name, args...)
 }
 
 func (c *ConfigMap) runCommand(name string, args ...string) CommandResult {
