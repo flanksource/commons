@@ -62,3 +62,9 @@ func (o Observed) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	return next.RoundTrip(req)
 }
+
+// Unwrap and Rewrap make Observed an http.TransportWrapper, so a middleware
+// that has to configure the transport beneath, such as its dialer, still can.
+func (o Observed) Unwrap() http.RoundTripper { return o.Next }
+
+func (o Observed) Rewrap(next http.RoundTripper) http.RoundTripper { return Observed{Next: next} }

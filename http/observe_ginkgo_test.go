@@ -2,6 +2,7 @@ package http_test
 
 import (
 	"context"
+	"net"
 	stdhttp "net/http"
 	"net/http/httptest"
 
@@ -62,6 +63,33 @@ var _ = Describe("observing every client's requests", func() {
 		_, err := commonshttp.NewClient().R(context.Background()).Get(server.URL + "/start")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(seen).To(Equal([]string{"first /start", "second /end"}))
+	})
+
+	It("leaves a middleware able to reach and replace the transport beneath, and still sees each request once", func() {
+		server := httptest.NewServer(stdhttp.HandlerFunc(func(stdhttp.ResponseWriter, *stdhttp.Request) {}))
+		DeferCleanup(server.Close)
+		var seen []string
+		DeferCleanup(observe(func(r *stdhttp.Request) { seen = append(seen, r.URL.Path) }))
+		dialled := 0
+		var over func(stdhttp.RoundTripper) stdhttp.RoundTripper
+		over = func(next stdhttp.RoundTripper) stdhttp.RoundTripper {
+			if around, is := next.(commonshttp.TransportWrapper); is {
+				return around.Rewrap(over(around.Unwrap()))
+			}
+			own, is := next.(*stdhttp.Transport)
+			Expect(is).To(BeTrue(), "%T", next)
+			transport := own.Clone()
+			transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+				dialled++
+				return (&net.Dialer{}).DialContext(ctx, network, address)
+			}
+			return transport
+		}
+
+		_, err := commonshttp.NewClient().Use(over).R(context.Background()).Get(server.URL + "/through")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(seen).To(Equal([]string{"/through"}))
+		Expect(dialled).To(Equal(1))
 	})
 
 	It("sees each hop of clients built before and after it, until it is released", func() {
