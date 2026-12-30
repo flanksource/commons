@@ -33,7 +33,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@a5ac7e51b41094c92402da3b24376905380afc29 # v4.1.6
 
-      - uses: flanksource/gavel@v0.0.99
+      - uses: flanksource/gavel@426d2cdfd645ea1539ef3856a7b348ee77974c4d # v0.0.99
         with:
           args: test
           version: latest
