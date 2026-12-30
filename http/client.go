@@ -1069,6 +1069,7 @@ func (c *Client) roundTrip(r *Request) (resp *Response, err error) {
 		transport = &curlLogTransport{base: transport}
 	}
 	transport = applyMiddleware(transport, r.client.harMiddlewares...)
+	transport = middlewares.Observed(transport)
 
 	if c.authConfig != nil {
 		if c.authConfig.AWSCredentialsProvider != nil {
