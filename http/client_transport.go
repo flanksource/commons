@@ -3,6 +3,8 @@ package http
 import (
 	"crypto/tls"
 	stdhttp "net/http"
+
+	"github.com/flanksource/commons/http/middlewares"
 )
 
 // configureTransport applies configure to a clone of the innermost
@@ -49,7 +51,7 @@ func (c *Client) setTransportBase(base stdhttp.RoundTripper) {
 		return
 	}
 	c.baseTransport = base
-	c.httpClient.Transport = applyMiddleware(base, c.transportMiddlewares...)
+	c.httpClient.Transport = applyMiddleware(middlewares.Observed{Next: base}, c.transportMiddlewares...)
 }
 
 func ensureTLSClientConfig(transport *stdhttp.Transport) *tls.Config {

@@ -1052,7 +1052,7 @@ func (c *Client) roundTrip(r *Request) (resp *Response, err error) {
 		// Middleware such as Defensive clones the transport it wraps, so every
 		// per-request layer that owns connections is closed, not only isolated.
 		closers := []interface{ CloseIdleConnections() }{isolated}
-		transport = rewrap(isolated)
+		transport = middlewares.Observed{Next: rewrap(isolated)}
 		for i := len(c.transportMiddlewares) - 1; i >= 0; i-- {
 			transport = c.transportMiddlewares[i](transport)
 			if closer, ok := transport.(interface{ CloseIdleConnections() }); ok {
@@ -1064,12 +1064,13 @@ func (c *Client) roundTrip(r *Request) (resp *Response, err error) {
 				closer.CloseIdleConnections()
 			}
 		}()
+	} else if len(c.transportMiddlewares) == 0 {
+		transport = middlewares.Observed{Next: transport}
 	}
 	if c.curlLog {
 		transport = &curlLogTransport{base: transport}
 	}
 	transport = applyMiddleware(transport, r.client.harMiddlewares...)
-	transport = middlewares.Observed(transport)
 
 	if c.authConfig != nil {
 		if c.authConfig.AWSCredentialsProvider != nil {
@@ -1130,11 +1131,9 @@ func (c *Client) Use(middleware ...middlewares.Middleware) *Client {
 	// The whole chain is rebuilt from the transport Use first saw, so a later
 	// Use appends behind the middleware already registered instead of wrapping
 	// outside it: Use(A).Use(B) and Use(A, B) both run A before B.
-	if len(c.transportMiddlewares) == 0 {
-		c.baseTransport = c.httpClient.Transport
-	}
+	base := c.transportBase()
 	c.transportMiddlewares = append(c.transportMiddlewares, middleware...)
-	c.httpClient.Transport = applyMiddleware(c.baseTransport, c.transportMiddlewares...)
+	c.setTransportBase(base)
 	return c
 }
 
