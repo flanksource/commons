@@ -40,6 +40,10 @@ func Defensive(options DefensiveOptions) middlewares.Middleware {
 		if next == nil {
 			next = stdhttp.DefaultTransport
 		}
+		observed, observing := next.(middlewares.Observed)
+		if observing {
+			next = observed.Next
+		}
 		transport, ok := next.(*stdhttp.Transport)
 		if !ok {
 			// Defensive controls the dialer, so it can only wrap the concrete
@@ -72,7 +76,11 @@ func Defensive(options DefensiveOptions) middlewares.Middleware {
 		configured.TLSClientConfig.InsecureSkipVerify = false
 		configured.DialTLSContext = defensiveTLSDialContext(configured.DialContext, configured.TLSClientConfig)
 
-		return &defensiveRoundTripper{transport: configured, options: options}
+		next = configured
+		if observing {
+			next = middlewares.Observed{Next: configured}
+		}
+		return &defensiveRoundTripper{transport: configured, next: next, options: options}
 	}
 }
 
@@ -89,6 +97,7 @@ func (t misconfiguredRoundTripper) RoundTrip(*stdhttp.Request) (*stdhttp.Respons
 
 type defensiveRoundTripper struct {
 	transport *stdhttp.Transport
+	next      stdhttp.RoundTripper
 	options   DefensiveOptions
 }
 
@@ -102,7 +111,7 @@ func (t *defensiveRoundTripper) RoundTrip(request *stdhttp.Request) (*stdhttp.Re
 	if err := validateDefensiveCredentials(request); err != nil {
 		return nil, err
 	}
-	return t.transport.RoundTrip(request)
+	return t.next.RoundTrip(request)
 }
 
 // CloseIdleConnections closes the idle connections of the transport clone

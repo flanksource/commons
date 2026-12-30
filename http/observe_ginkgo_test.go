@@ -7,12 +7,63 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"golang.org/x/oauth2"
 
 	commonshttp "github.com/flanksource/commons/http"
 	"github.com/flanksource/commons/http/middlewares"
+	"github.com/flanksource/commons/http/middlewares/bearer"
 )
 
 var _ = Describe("observing every client's requests", func() {
+	observe := func(record func(*stdhttp.Request)) func() {
+		return middlewares.Observe(func(next stdhttp.RoundTripper) stdhttp.RoundTripper {
+			return middlewares.RoundTripperFunc(func(r *stdhttp.Request) (*stdhttp.Response, error) {
+				record(r)
+				return next.RoundTrip(r)
+			})
+		})
+	}
+
+	It("sees the authorization header added by Use on the transmitted request", func() {
+		server := httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+			w.Header().Set("Received-Authorization", r.Header.Get("Authorization"))
+		}))
+		DeferCleanup(server.Close)
+		client := commonshttp.NewClient().Use(bearer.New(oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "example"})))
+		var seen []string
+		DeferCleanup(observe(func(r *stdhttp.Request) {
+			seen = append(seen, r.Header.Get("Authorization"))
+		}))
+
+		response, err := client.R(context.Background()).Get(server.URL)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(response.Header.Get("Received-Authorization")).To(Equal("Bearer example"))
+		Expect(seen).To(Equal([]string{"Bearer example"}))
+	})
+
+	It("applies observer changes between redirect hops", func() {
+		server := httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+			if r.URL.Path == "/start" {
+				stdhttp.Redirect(w, r, "/end", stdhttp.StatusFound)
+			}
+		}))
+		DeferCleanup(server.Close)
+		var seen []string
+		var release func()
+		release = observe(func(r *stdhttp.Request) {
+			seen = append(seen, "first "+r.URL.Path)
+			release()
+			DeferCleanup(observe(func(req *stdhttp.Request) {
+				seen = append(seen, "second "+req.URL.Path)
+			}))
+		})
+		DeferCleanup(release)
+
+		_, err := commonshttp.NewClient().R(context.Background()).Get(server.URL + "/start")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(seen).To(Equal([]string{"first /start", "second /end"}))
+	})
+
 	It("sees each hop of clients built before and after it, until it is released", func() {
 		server := httptest.NewTLSServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 			if r.URL.Path == "/moved" {
@@ -27,17 +78,14 @@ var _ = Describe("observing every client's requests", func() {
 		}
 		before := commonshttp.NewClient().InsecureSkipVerify(true)
 		var seen []string
-		record := func(name string) middlewares.Middleware {
-			return func(next stdhttp.RoundTripper) stdhttp.RoundTripper {
-				return middlewares.RoundTripperFunc(func(r *stdhttp.Request) (*stdhttp.Response, error) {
-					seen = append(seen, name+" "+r.URL.Path)
-					return next.RoundTrip(r)
-				})
+		record := func(name string) func(*stdhttp.Request) {
+			return func(r *stdhttp.Request) {
+				seen = append(seen, name+" "+r.URL.Path)
 			}
 		}
-		first := middlewares.Observe(record("first"))
+		first := observe(record("first"))
 		DeferCleanup(first)
-		second := middlewares.Observe(record("second"))
+		second := observe(record("second"))
 		DeferCleanup(second)
 
 		get(before, "/moved")

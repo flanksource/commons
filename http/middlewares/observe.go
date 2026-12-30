@@ -47,15 +47,18 @@ func replaceObservers(keep func(*observer) bool, added ...*observer) {
 	observers.active.Store(&next)
 }
 
-// Observed is next wrapped by the registered observers, or next itself when
-// there are none.
-func Observed(next http.RoundTripper) http.RoundTripper {
+// Observed applies the observers active at the start of each transport attempt.
+type Observed struct {
+	Next http.RoundTripper
+}
+
+func (o Observed) RoundTrip(req *http.Request) (*http.Response, error) {
+	next := o.Next
 	active := observers.active.Load()
-	if active == nil {
-		return next
+	if active != nil {
+		for i := len(*active) - 1; i >= 0; i-- {
+			next = (*active)[i].middleware(next)
+		}
 	}
-	for i := len(*active) - 1; i >= 0; i-- {
-		next = (*active)[i].middleware(next)
-	}
-	return next
+	return next.RoundTrip(req)
 }
