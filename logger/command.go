@@ -73,7 +73,14 @@ func stripURLPasswords(text string, users bool) string {
 // of a MySQL client. An argument with spaces of its own is masked whole only
 // when it is quoted. Secrets are masked in full, not as by PrintableSecret.
 func StripSecretsFromCommand(line string) string {
-	line = stripURLPasswords(stripSecretShapes(line), true)
+	return stripLabels(commandMask{}.line(stripAnywhere(line)), maskWhole)
+}
+
+func maskWhole(string) string { return maskedSecret }
+
+// stripAnywhere masks what is a secret without the command around it.
+func stripAnywhere(line string) string {
+	line = stripDigest(stripURLPasswords(stripSecretShapes(line), true))
 	line = joinedHeaderPattern.ReplaceAllStringFunc(line, func(match string) string {
 		parts := joinedHeaderPattern.FindStringSubmatch(match)
 		if !secretName(parts[2], true) {
@@ -81,10 +88,8 @@ func StripSecretsFromCommand(line string) string {
 		}
 		return parts[1] + parts[2] + ": " + parts[3]
 	})
-	return stripLabels(commandMask{}.line(stripBearer(line, maskWhole)), maskWhole)
+	return stripBearer(line, maskWhole)
 }
-
-func maskWhole(string) string { return maskedSecret }
 
 // StripSecretsFromArgs is a copy of args, which may start with the program's
 // name, with the secrets removed that StripSecretsFromCommand removes. It knows
@@ -93,7 +98,7 @@ func StripSecretsFromArgs(args []string) []string {
 	stripped := slices.Clone(args)
 	var state commandMask
 	for i, arg := range args {
-		stripped[i] = state.argument(arg, false)
+		stripped[i] = stripLabels(state.argument(stripAnywhere(arg), false), maskWhole)
 	}
 	return stripped
 }
@@ -164,9 +169,10 @@ func (m *commandMask) masked(arg, quote string, shell bool) string {
 	return m.stripArg(arg, shell, quote != "")
 }
 
-// program notes the program that the arguments after it are for.
+// program notes the program that the arguments after it are for. curl runs none:
+// what is named like one is a file that it writes.
 func (m *commandMask) program(arg string) {
-	if strings.Contains(arg, "://") {
+	if m.tool == "curl" || strings.Contains(arg, "://") {
 		return
 	}
 	tool, _, _ := strings.Cut(path.Base(arg), ":") // an image has a tag
@@ -281,8 +287,7 @@ func stripAssignments(text string) string {
 		}
 		before, name, rest := text[:found[2]], text[found[2]:found[3]], text[found[1]:]
 		out.WriteString(text[:found[1]])
-		// PWD is the shell's folder, and the password of a connection string.
-		if secretAssignment(name) || strings.EqualFold(name, "pwd") && !strings.HasPrefix(rest, "/") {
+		if secretAssignment(name) || strings.EqualFold(name, "pwd") && !isFolder(before, rest) {
 			inURL := strings.Contains(before[strings.LastIndexAny(before, " \t\n")+1:], "?")
 			kept, value := assignedValue(name, rest, inURL)
 			out.WriteString(kept + maskValue(value))
@@ -290,6 +295,13 @@ func stripAssignments(text string) string {
 		}
 		text = rest
 	}
+}
+
+// isFolder reports the value of a PWD that is the shell's folder, and not the
+// password of a connection string, whose fields a ; separates.
+func isFolder(before, value string) bool {
+	word, _, _ := strings.Cut(value, " ")
+	return strings.HasPrefix(value, "/") && !strings.HasSuffix(before, ";") && !strings.Contains(strings.TrimRight(word, ";"), ";")
 }
 
 // maskValue masks value and keeps its quotes.

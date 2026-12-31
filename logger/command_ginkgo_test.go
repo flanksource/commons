@@ -132,6 +132,9 @@ var _ = DescribeTable("a secret is masked to its end", func(command, want string
 	Entry("the flag of an encoded secret", "tool --secret-base64 alpha run", "tool --secret-base64 **** run"),
 	Entry("the flag of several tokens", "tool --api-tokens alpha run", "tool --api-tokens **** run"),
 	Entry("a user and password of digits", "curl -u "+digits+" x", "curl -u 123:**** x"),
+	Entry("a file named like a program", "curl -o kubectl -u me:"+"alpha x", "curl -o kubectl -u me:**** x"),
+	Entry("a connection string", "tool Server=db;Pwd=/alpha;User=me", "tool Server=db;Pwd=****"),
+	Entry("Digest as ps shows it", `curl -H Authorization: Digest username="me", nonce="a:b", response="alpha" x`, `curl -H Authorization: Digest **** x`),
 	Entry("a password with ://", "curl --user bob:a://b x", "curl --user bob:**** x"),
 	Entry("apostrophes that quote nothing", "tool --note Bob's --password alpha --list it's", "tool --note Bob's --password **** --list it's"),
 	Entry("an apostrophe alone", "mysql --note Bob's -palpha db", "mysql --note Bob's -p**** db"),
@@ -140,12 +143,17 @@ var _ = DescribeTable("a secret is masked to its end", func(command, want string
 	Entry("a scheme in an assignment", `X="Authorization=Bearer alpha" y`, `X="Authorization=Bearer ****" y`),
 	Entry("a scheme in an assignment without quotes", `tool Authorization=Basic alpha y`, `tool Authorization=Basic **** y`),
 	Entry("a kind of authentication", `tool --auth=basic --port 1`, `tool --auth=**** --port 1`),
+	Entry("quotes within those of a script", `sh -c 'curl -H "Authorization: Bearer alpha" --password "`+phrase+`" x'`, `sh -c 'curl -H "Authorization: ****" --password "****" x'`),
 	Entry("a cut quote after -p", `mysql -p"`+phrase, `mysql -p****`),
 )
 
 var _ = DescribeTable("each argument is masked to its end", func(args, want []string) {
 	Expect(StripSecretsFromArgs(args)).To(Equal(want))
 },
+	Entry("a URL in a script", []string{"sh", "-c", "curl https://me:" + "alpha@example.com -HX-Api-Key:alpha"}, []string{"sh", "-c", "curl https://****@example.com -HX-Api-Key: ****"}),
+	Entry("a token in a header", []string{"curl", "-H", "X-Debug: ghp_" + "0123456789abcdefghij"}, []string{"curl", "-H", "X-Debug: ****"}),
+	Entry("a token and a label in a script", []string{"sh", "-c", "send Bearer alpha password => alpha"}, []string{"sh", "-c", "send Bearer **** password => ****"}),
+	Entry("a file named like a program", []string{"curl", "-o", "kubectl", "-u", "me:" + "alpha", "x"}, []string{"curl", "-o", "kubectl", "-u", "me:****", "x"}),
 	Entry("a wrapped program", []string{"sudo", "mysql", "-palpha", "db"}, []string{"sudo", "mysql", "-p****", "db"}),
 	Entry("a user and password of digits", []string{"curl", "-u", digits, "--user", "bob:a://b"}, []string{"curl", "-u", "123:****", "--user", "bob:****"}),
 	Entry("flags", []string{"tool", "--db-pwd", "alpha", "--secret-base64", "alpha", "--api-tokens", "-alpha"}, []string{"tool", "--db-pwd", "****", "--secret-base64", "****", "--api-tokens", "****"}),
@@ -155,20 +163,24 @@ var _ = DescribeTable("each argument is masked to its end", func(args, want []st
 	Entry("ids of a container", []string{"sudo", "docker", "run", "-u", "1000:1000", "img", "--key-id", "7"}, []string{"sudo", "docker", "run", "-u", "1000:1000", "img", "--key-id", "7"}),
 )
 
+// best is the shortest of three runs of strip over line.
+func best(strip func(string) string, line string) time.Duration {
+	took := time.Hour
+	for range 3 {
+		started := time.Now()
+		strip(line)
+		took = min(took, time.Since(started))
+	}
+	return took
+}
+
 var _ = DescribeTable("masks a long line in linear time", func(strip func(string) string) {
+	runs := func(n int) string { return "--password " + strings.Repeat(";", n) + "x" }
+	Expect(best(strip, runs(128<<10))).To(BeNumerically("<", 80*best(strip, runs(8<<10))+5*time.Millisecond))
 	for _, part := range []string{`'`, `"`, `\"`, `"'`, `\\"' `, `a="b' `, `TOKEN=`, `password: `, `https://a:`, `-p `, `mysql `, `; `, `x'y z' `, `[{"a":`, `password `, `password for a `, `Bearer `, `token => `} {
 		short, long := strings.Repeat(part, (8<<10)/len(part)), strings.Repeat(part, (128<<10)/len(part))
-		took := func(line string) time.Duration {
-			best := time.Hour
-			for range 3 {
-				started := time.Now()
-				strip(line)
-				best = min(best, time.Since(started))
-			}
-			return best
-		}
 		// Sixteen times as long: 256 times as slow if it were quadratic.
-		Expect(took(long)).To(BeNumerically("<", 80*took(short)+5*time.Millisecond), "%q", part)
+		Expect(best(strip, long)).To(BeNumerically("<", 80*best(strip, short)+5*time.Millisecond), "%q", part)
 	}
 },
 	Entry("of a command", StripSecretsFromCommand),
@@ -191,6 +203,18 @@ var _ = DescribeTable("secrets in any text", func(text, want string) {
 	Entry("a key with escaped quotes", `password="a\"`+phrase+`", port=1`, `password="****a", port=1`),
 	Entry("names of all kinds within a line", "message npm_auth=alpha MYSQL_PWD=alpha AZURE_CONNECTION_STRING=alpha", "message npm_auth=a**** MYSQL_PWD=a**** AZURE_CONNECTION_STRING=a****"),
 	Entry("a pair within the value of another", "error: db: password=alpha url=token=alpha", "error: db: password=a**** url=token=a****"),
+	Entry("a quote within a value", "set password=ab'cd-efgh port=1", "set password=**** port=1"),
+	Entry("quoted text within a value", "message password=one'two three' end", "message password=**** end"),
+	Entry("quoted text within a flag's value", "message --password one'two three' end", "message --password **** end"),
+	Entry("a quote within a labelled value", "the password => ab'cd-efgh is set", "the password => **** is set"),
+	Entry("a value at the end of quoted text", `ran 'login password=alpha' and "login token=alpha" twice`, `ran 'login password=a****' and "login token=a****" twice`),
+	Entry("quotes within others", `ran 'send "Bearer alpha" "password=alpha" "token => alpha"' twice`, `ran 'send "Bearer a****" "password=a****" "token => a****"' twice`),
+	Entry("an apostrophe within a JSON value", `{"m":"set password=ab'cd-efgh to it","port":1}`, `{"m":"set password=**** to it","port":1}`),
+	Entry("a value after an apostrophe", "Bob's password=ab'cd-efgh end", "Bob's password=**** end"),
+	Entry("a connection string", "connect Server=db;Pwd=/swordfish;User Id=bob", "connect Server=db;Pwd=/****;User Id=bob"),
+	Entry("the start of a connection string", "connect Pwd=/swordfish;Server=db", "connect Pwd=/****;Server=db"),
+	Entry("a Digest header in JSON", `received {"Authorization":"Digest username=\"bob\", realm=\"a\", nonce=\"b\", uri=\"/\", response=\"alpha-beta-gamma-delta\"","port":1}`, `received {"Authorization":"****,length=97","port":1}`),
+	Entry("a Digest header", `Authorization: Digest username="bob", realm="a", response="alpha"`, `Authorization: Digest ****`),
 	Entry("the shell's folder", "started pwd=/work auth=ok", "started pwd=/work auth=ok"),
 	Entry("a pair in a JSON string", `{"m":"got token: hunter2","port":1}`, `{"m":"got token: h****","port":1}`),
 	Entry("a cookie in a JSON string", `{"h":"Cookie: a=hunter2; b=c","port":1}`, `{"h":"Cookie: ****","port":1}`),
@@ -240,6 +264,7 @@ var _ = DescribeTable("a text that only speaks of secrets stays readable", func(
 	Entry(nil, "TestToken case12345 passed"),
 	Entry(nil, "bearer token missing, Bearer authentication is required"),
 	Entry(nil, `WWW-Authenticate: Bearer realm="acme"`),
+	Entry(nil, `header.Set("X-Auth", "Bearer "+value(1)) and "token "+id`),
 	Entry(nil, "mail the password me@example.com"),
 	Entry(nil, "| basic / bearer / oauth | such as `Bearer ` with its space | bearer | x |"),
 )

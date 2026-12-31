@@ -32,29 +32,36 @@ var (
 // key: x", or "Password for me: x". Where nothing but a space or "is"
 // is between, only a word that cannot be ordinary text is masked.
 func stripLabels(text string, redact func(string) string) string {
-	return stripAfter(text, labelPattern, redact, func(rest string) int {
+	return stripAfter(text, labelPattern, redact, func(rest string, open byte) int {
 		separator := labelTargetPattern.FindString(rest)
 		if separator == "" {
 			separator = labelSeparatorPattern.FindString(rest)
 		}
 		if separator != "" {
-			if word, quoted := labelled(rest[len(separator):]); word == "" || !quoted && codePattern.MatchString(word) {
+			if word, quoted := labelled(rest[len(separator):], open); word == "" || !quoted && codePattern.MatchString(word) {
 				return -1
 			}
 			return len(separator)
 		}
 		separator = labelIsPattern.FindString(rest)
-		if word, _ := labelled(rest[len(separator):]); separator == "" || !unordinary(word) {
+		if word, _ := labelled(rest[len(separator):], open); separator == "" || !unordinary(word) {
 			return -1
 		}
 		return len(separator)
 	})
 }
 
+// digestPattern are the fields of a Digest header, as it is sent.
+var digestPattern = regexp.MustCompile(`(?i)\b(digest\s+)username=(?:"[^"\n]*"|[^\s,"\\]+)(?:,\s*\w+=(?:"[^"\n]*"|[^\s,"\\]+))*`)
+
+func stripDigest(text string) string {
+	return digestPattern.ReplaceAllString(text, "${1}"+maskedSecret)
+}
+
 // stripBearer masks the token after the word Bearer, however short.
 func stripBearer(text string, redact func(string) string) string {
-	return stripAfter(text, bearerPattern, redact, func(rest string) int {
-		if word, _ := labelled(rest); !letterPattern.MatchString(word) || bearerWordPattern.MatchString(word) {
+	return stripAfter(text, bearerPattern, redact, func(rest string, open byte) int {
+		if word, _ := labelled(rest, open); !letterPattern.MatchString(word) || bearerWordPattern.MatchString(word) {
 			return -1
 		}
 		return 0
@@ -62,21 +69,25 @@ func stripBearer(text string, redact func(string) string) string {
 }
 
 // stripAfter masks the value after each match of pattern. find gives where the
-// value starts in the rest of the text, or -1 when none does.
-func stripAfter(text string, pattern *regexp.Regexp, redact func(string) string, find func(rest string) int) string {
+// value starts in the rest of the text, which the quote open is around, or -1 when
+// none does.
+func stripAfter(text string, pattern *regexp.Regexp, redact func(string) string, find func(rest string, open byte) int) string {
 	var out strings.Builder
+	open := byte(0)
 	for {
 		match := pattern.FindStringIndex(text)
 		if match == nil {
 			return out.String() + text
 		}
 		out.WriteString(text[:match[1]])
+		open = openQuote(text[:match[1]], open)
 		text = text[match[1]:]
-		start := find(text)
+		start := find(text, open)
 		if start < 0 {
 			continue
 		}
-		value, quoted := labelled(text[start:])
+		open = openQuote(text[:start], open)
+		value, quoted := labelled(text[start:], open)
 		out.WriteString(text[:start])
 		text = text[start:]
 		if strings.Contains(value, maskedSecret) {
@@ -92,15 +103,13 @@ func stripAfter(text string, pattern *regexp.Regexp, redact func(string) string,
 	}
 }
 
-// labelled is the value that rest starts with: what is in its quotes, or a word.
-func labelled(rest string) (value string, quoted bool) {
-	if end := closingQuote(rest); end > 0 {
+// labelled is the value that rest starts with, within the quote open: what is in
+// its own quotes, or a word.
+func labelled(rest string, open byte) (value string, quoted bool) {
+	if end := closingQuote(rest); end > 0 && rest[0] != open {
 		return rest[1:end], true
 	}
-	if end := strings.IndexAny(rest, spaces+`"'`); end >= 0 {
-		return rest[:end], false
-	}
-	return rest, false
+	return rest[:valueEnd(rest, spaces, open)], false
 }
 
 // unordinary reports a word that cannot be one of a text: it has a digit or a

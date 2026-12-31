@@ -235,7 +235,7 @@ func StripSecrets(text string, extraKeys ...string) string {
 		uri.RawQuery = redactQuery(uri.RawQuery, func(key string) bool { return matchesSensitiveKey(key, extraKeys) })
 		return stripSecretShapes(uri.Redacted())
 	}
-	text = stripURLPasswords(stripSecretShapes(text), false)
+	text = stripDigest(stripURLPasswords(stripSecretShapes(text), false))
 	text = cookiePattern.ReplaceAllString(text, "${1}"+maskedSecret)
 	text = redactValues(text, secretFlagPattern, nil)
 
@@ -302,11 +302,11 @@ func redactSensitiveLine(line string, extraKeys []string) (string, bool) {
 	if trimmed == "" {
 		return line, true
 	}
-	value, suffix := splitSecretValue(trimmed)
+	value, suffix := splitSecretValue(trimmed, openQuote(line[:idx+1], 0))
 	return line[:idx+1] + spaces + redactSecretLiteral(value) + redactInlineSecrets(suffix, extraKeys), true
 }
 
-func splitSecretValue(s string) (value, suffix string) {
+func splitSecretValue(s string, open byte) (value, suffix string) {
 	if len(s) == 0 {
 		return "", ""
 	}
@@ -314,30 +314,47 @@ func splitSecretValue(s string) (value, suffix string) {
 	if s[0] == '\'' || s[0] == '"' {
 		stops += " \t}]"
 	}
-	end := valueEnd(s, stops)
+	end := valueEnd(s, stops, open)
 	return strings.TrimRight(s[:end], " \t"), s[end:]
 }
 
-// valueEnd is where the value ends that s starts with, in a text that may itself be
-// in quotes: only those that the value starts with are its own.
-func valueEnd(s, stops string) int {
-	if opensQuote(s) {
+// closes reports that s starts with the quote open, or with the end of quotes
+// within it: one at the end of a word.
+func closes(s string, open byte) bool {
+	return s[0] == open || (s[0] == '"' || s[0] == '\'') && (len(s) == 1 || s[1] == open || strings.IndexByte(spaces+",;)]}", s[1]) >= 0)
+}
+
+// valueEnd is where the value ends that s starts with: at one of stops outside its
+// quotes, or where the quote open ends, which the text around the value is in.
+func valueEnd(s, stops string, open byte) int {
+	if (s == "" || s[0] != open) && opensQuote(s) {
 		return len(s)
 	}
-	for i := closingQuote(s) + 1; i < len(s); i++ {
+	start := 0
+	if s != "" && s[0] != open {
+		start = closingQuote(s) + 1
+	}
+	for i := start; i < len(s); i++ {
 		n := separator(s[i:])
 		switch {
-		case strings.IndexByte(stops+`"'`, s[i]) >= 0, endsCommand(s[i:], n):
+		case open != 0 && closes(s[i:], open), strings.IndexByte(stops, s[i]) >= 0, endsCommand(s[i:], n):
 			return i
-		case s[i] == '\\' && i+1 < len(s) && s[i+1] != '"' && s[i+1] != '\'':
+		case n > 0:
+			if stop := strings.IndexAny(s[i:i+n], stops); stop > 0 {
+				return i + stop
+			}
+			i += n - 1
+		case s[i] == '\\' && i+1 < len(s) && s[i+1] != open:
 			i++
+		case open == 0:
+			i += max(0, closingQuote(s[i:]))
 		}
 	}
 	return len(s)
 }
 
 func redactSecretLiteral(s string) string {
-	if s == maskedSecret {
+	if s == maskedSecret || strings.EqualFold(s, "digest "+maskedSecret) {
 		return s
 	}
 	if enclosed(s) {
@@ -352,7 +369,7 @@ func redactSecretLiteral(s string) string {
 func redactInlineSecrets(line string, extraKeys []string) string {
 	line = inlineAuthorizationPattern.ReplaceAllStringFunc(line, func(match string) string {
 		parts := inlineAuthorizationPattern.FindStringSubmatch(match)
-		if len(parts) != 5 {
+		if len(parts) != 5 || parts[4] == maskedSecret {
 			return match
 		}
 		return parts[1] + parts[2] + parts[3] + " " + printableValue(parts[4])
@@ -362,6 +379,7 @@ func redactInlineSecrets(line string, extraKeys []string) string {
 
 func redactValues(text string, pattern *regexp.Regexp, extraKeys []string) string {
 	var out strings.Builder
+	open := byte(0)
 	for {
 		match := pattern.FindStringSubmatchIndex(text)
 		if match == nil {
@@ -369,22 +387,22 @@ func redactValues(text string, pattern *regexp.Regexp, extraKeys []string) strin
 			return out.String()
 		}
 		out.WriteString(text[:match[1]])
+		open = openQuote(text[:match[1]], open)
 		rest := text[match[1]:]
 		if pattern == secretFlagPattern {
-			end := valueEnd(rest, spaces)
+			end := valueEnd(rest, spaces, open)
 			out.WriteString(maskedSecret)
 			text = rest[end:]
 			continue
 		}
 		key := text[match[2]:match[3]]
-		// PWD is the shell's folder.
-		if matchesSensitiveKey(key, extraKeys) && (!strings.EqualFold(key, "pwd") || !strings.HasPrefix(rest, "/")) {
-			if isAuthorization(key) {
+		if matchesSensitiveKey(key, extraKeys) && (!strings.EqualFold(key, "pwd") || !isFolder(text[:match[0]], rest)) {
+			if isAuthorization(key) && closingQuote(rest) < 0 {
 				scheme := schemePattern.FindString(rest)
 				out.WriteString(scheme)
 				rest = rest[len(scheme):]
 			}
-			end := valueEnd(rest, " \t\r\n,;&}]")
+			end := valueEnd(rest, " \t\r\n,;&}]", open)
 			out.WriteString(redactSecretLiteral(rest[:end]))
 			rest = rest[end:]
 		}
