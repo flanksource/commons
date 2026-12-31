@@ -73,6 +73,23 @@ func closingQuote(s string) int {
 	return -1
 }
 
+// openQuote is the quote that is open at the end of text, when open was at its
+// start, or 0. An apostrophe within a word opens none, and none lasts longer than
+// its line.
+func openQuote(text string, open byte) byte {
+	for i := 0; i < len(text); i++ {
+		switch c := text[i]; {
+		case c == '\\' && open != '\'':
+			i++
+		case c == '\n', c == open:
+			open = 0
+		case open == 0 && (c == '"' || c == '\'' && (i == 0 || !isWordByte(text[i-1]))):
+			open = c
+		}
+	}
+	return open
+}
+
 // opensQuote reports a value that starts with a quote that nothing closes, as in
 // a line that was cut: all that follows is the value.
 func opensQuote(value string) bool {
