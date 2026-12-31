@@ -85,15 +85,10 @@ func isNonSensitiveKey(v string) bool {
 	return false
 }
 
-var inlineSecretPattern = regexp.MustCompile(`(?i)(["']?)([a-z0-9_.-]*(?:user|pass|secret|key|token|sessionid|sessid|authorization|credential|signature)[a-z0-9_.-]*)(["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&}]+)`)
 var inlineAuthorizationPattern = regexp.MustCompile(`(?i)\b(authorization)(\s*[:=]\s*)([A-Za-z]+)\s+([^\s,;]+)`)
 
-// inlineKeyValuePattern matches any key/value pair, so caller-supplied
-// extraKeys can be matched against keys the built-in patterns don't know.
-var inlineKeyValuePattern = regexp.MustCompile(`(["']?)([A-Za-z0-9_.-]+)(["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&}]+)`)
-
-// secretFlagPattern matches the flags that say in any text that a secret follows.
-var secretFlagPattern = regexp.MustCompile(`(?i)(--(?:password|token|secret|api-key)(?:=|\s+))("[^"]*"|'[^']*'|[^\s"']+)`)
+var inlineKeyValuePattern = regexp.MustCompile(`([\w.-]+)["']?\s*[:=]\s*`)
+var secretFlagPattern = regexp.MustCompile(`(?i)--(?:password|token|secret|api-key)(?:=|\s+)`)
 var cookiePattern = regexp.MustCompile(`(?i)(\bcookie\s*:\s*)[^\s"';]+(?:;\s*[^\s"';]+)*`)
 
 // IsSensitiveKey reports whether the value of a header or of a field of a body
@@ -241,7 +236,8 @@ func StripSecrets(text string, extraKeys ...string) string {
 		return stripSecretShapes(uri.Redacted())
 	}
 	text = stripURLPasswords(stripSecretShapes(text), false)
-	text = secretFlagPattern.ReplaceAllString(cookiePattern.ReplaceAllString(text, "${1}"+maskedSecret), "${1}"+maskedSecret)
+	text = cookiePattern.ReplaceAllString(text, "${1}"+maskedSecret)
+	text = redactValues(text, secretFlagPattern, nil)
 
 	lines := strings.Split(text, "\n")
 	for i, line := range lines {
@@ -304,31 +300,30 @@ func redactSensitiveLine(line string, extraKeys []string) (string, bool) {
 		return line, true
 	}
 	value, suffix := splitSecretValue(trimmed)
-	return line[:idx+1] + spaces + redactSecretLiteral(value) + suffix, true
+	return line[:idx+1] + spaces + redactSecretLiteral(value) + redactInlineSecrets(suffix, extraKeys), true
 }
 
 func splitSecretValue(s string) (value, suffix string) {
 	if len(s) == 0 {
 		return "", ""
 	}
+	stops := ",;&"
 	if s[0] == '\'' || s[0] == '"' {
-		if end := strings.IndexByte(s[1:], s[0]); end >= 0 {
-			idx := end + 2
-			return s[:idx], s[idx:]
-		}
+		stops += " \t}]"
 	}
-	if idx := strings.IndexAny(s, ",;&"); idx >= 0 {
-		return strings.TrimRight(s[:idx], " \t"), s[idx:]
-	}
-	return s, ""
+	end := valueEnd(s, stops)
+	return strings.TrimRight(s[:end], " \t"), s[end:]
 }
 
 func redactSecretLiteral(s string) string {
 	if s == maskedSecret {
 		return s
 	}
-	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
-		return string(s[0]) + PrintableSecret(s[1:len(s)-1]) + string(s[len(s)-1])
+	if enclosed(s) {
+		return s[:1] + PrintableSecret(s[1:len(s)-1]) + s[:1]
+	}
+	if strings.ContainsAny(s, "\"'\\") {
+		return maskedSecret
 	}
 	return PrintableSecret(s)
 }
@@ -341,23 +336,30 @@ func redactInlineSecrets(line string, extraKeys []string) string {
 		}
 		return parts[1] + parts[2] + parts[3] + " " + printableValue(parts[4])
 	})
-	line = inlineSecretPattern.ReplaceAllStringFunc(line, func(match string) string {
-		parts := inlineSecretPattern.FindStringSubmatch(match)
-		if len(parts) != 5 || !IsSensitiveLogKey(parts[2]) {
-			return match
+	return redactValues(line, inlineKeyValuePattern, extraKeys)
+}
+
+func redactValues(text string, pattern *regexp.Regexp, extraKeys []string) string {
+	var out strings.Builder
+	for {
+		match := pattern.FindStringSubmatchIndex(text)
+		if match == nil {
+			out.WriteString(text)
+			return out.String()
 		}
-		return parts[1] + parts[2] + parts[3] + redactSecretLiteral(parts[4])
-	})
-	if len(extraKeys) == 0 {
-		return line
+		out.WriteString(text[:match[1]])
+		rest := text[match[1]:]
+		if pattern == secretFlagPattern {
+			end := valueEnd(rest, " \t\r\n|;")
+			out.WriteString(maskedSecret)
+			text = rest[end:]
+			continue
+		}
+		if matchesSensitiveKey(text[match[2]:match[3]], extraKeys) && !maskedBeforeQuote(rest) {
+			end := valueEnd(rest, " \t\r\n,;&}]")
+			out.WriteString(redactSecretLiteral(rest[:end]))
+			rest = rest[end:]
+		}
+		text = rest
 	}
-	// inlineSecretPattern only knows the built-in substrings, so caller-supplied
-	// keys need a pass over every key/value pair on the line.
-	return inlineKeyValuePattern.ReplaceAllStringFunc(line, func(match string) string {
-		parts := inlineKeyValuePattern.FindStringSubmatch(match)
-		if len(parts) != 5 || !matchesSensitiveKey(parts[2], extraKeys) {
-			return match
-		}
-		return parts[1] + parts[2] + parts[3] + redactSecretLiteral(parts[4])
-	})
 }
