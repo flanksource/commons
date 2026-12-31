@@ -92,6 +92,13 @@ var inlineAuthorizationPattern = regexp.MustCompile(`(?i)\b(authorization)(\s*[:
 // extraKeys can be matched against keys the built-in patterns don't know.
 var inlineKeyValuePattern = regexp.MustCompile(`(["']?)([A-Za-z0-9_.-]+)(["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&}]+)`)
 
+// secretFlagPattern matches the flags that say in any text that a secret follows.
+var secretFlagPattern = regexp.MustCompile(`(?i)(--(?:password|token|secret|api-key)(?:=|\s+))("[^"]*"|'[^']*'|[^\s"']+)`)
+var cookiePattern = regexp.MustCompile(`(?i)(\bcookie\s*:\s*)[^\s"';]+(?:;\s*[^\s"';]+)*`)
+
+// IsSensitiveKey reports whether the value of a header or of a field of a body
+// is a secret: IsSensitiveLogKey says so, or the key holds one of SensitiveKeys
+// anywhere, as "keyword" does.
 func IsSensitiveKey(v string) bool {
 	v = normalizeSensitiveKey(v)
 	if isNonSensitiveKey(v) {
@@ -102,25 +109,29 @@ func IsSensitiveKey(v string) bool {
 			return true
 		}
 	}
-	return false
+	return IsSensitiveLogKey(v)
 }
 
+// IsSensitiveLogKey reports whether the value of a key in text is a secret. It
+// goes by the words of the key, as PGPASSWORD, NPM_AUTH or accessToken, so
+// ordinary words that hold one of SensitiveKeys, such as "keyword", stay visible.
+// A key that says where a secret is, such as token_file, is none, and neither is
+// a public_key.
 func IsSensitiveLogKey(v string) bool {
 	v = strings.Trim(strings.TrimSpace(strings.ToLower(v)), " _-.'\"{}[]")
 	if isNonSensitiveKey(v) {
 		return false
 	}
-	switch v {
-	case "authorization", "apikey", "api_key", "key", "pass", "passwd", "password", "pwd", "secret", "sessid", "sessionid", "token", "username":
+	if v == "username" || v == "pwd" {
 		return true
 	}
-	for _, part := range strings.FieldsFunc(v, func(r rune) bool { return r == '_' || r == '-' || r == '.' }) {
-		switch part {
-		case "authorization", "credential", "key", "pass", "passwd", "password", "pwd", "secret", "sessid", "sessionid", "signature", "token":
-			return true
-		}
+	if plainNamePattern.MatchString(v) {
+		return secretName(v, false)
 	}
-	return false
+	// Not a name but the start of a message, whose words are only taken whole.
+	return slices.ContainsFunc(strings.FieldsFunc(v, func(r rune) bool { return r == '_' || r == '-' || r == '.' }), func(part string) bool {
+		return part == "pwd" || slices.Contains(secretWords, part)
+	})
 }
 
 func SanitizeHeaders(headers http.Header, redactedHeaders ...string) http.Header {
@@ -213,7 +224,9 @@ func RedactLogMessage(text string) string {
 	return StripSecrets(text)
 }
 
-// StripSecrets takes a URL, YAML, INI, or log-formatted text and removes any potentially secret data.
+// StripSecrets takes a URL, YAML, INI, or log-formatted text and removes any potentially secret data:
+// the values of keys that IsSensitiveLogKey names, cookies, the passwords of URLs, private keys, and
+// the tokens of well-known services. Use StripSecretsFromCommand for a command line.
 // Short redacted values keep a tiny prefix/suffix to aid troubleshooting; long values only keep length.
 //
 // extraKeys adds application-specific key names (case-insensitive substring
@@ -225,8 +238,10 @@ func StripSecrets(text string, extraKeys ...string) string {
 	}
 	if uri, ok := parseAbsoluteURL(text); ok {
 		uri.RawQuery = redactQuery(uri.RawQuery, func(key string) bool { return matchesSensitiveKey(key, extraKeys) })
-		return uri.Redacted()
+		return stripSecretShapes(uri.Redacted())
 	}
+	text = stripURLPasswords(stripSecretShapes(text), false)
+	text = secretFlagPattern.ReplaceAllString(cookiePattern.ReplaceAllString(text, "${1}"+maskedSecret), "${1}"+maskedSecret)
 
 	lines := strings.Split(text, "\n")
 	for i, line := range lines {
@@ -309,6 +324,9 @@ func splitSecretValue(s string) (value, suffix string) {
 }
 
 func redactSecretLiteral(s string) string {
+	if s == maskedSecret {
+		return s
+	}
 	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
 		return string(s[0]) + PrintableSecret(s[1:len(s)-1]) + string(s[len(s)-1])
 	}
