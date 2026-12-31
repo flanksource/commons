@@ -1,6 +1,8 @@
 package logger
 
 import (
+	"strings"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
@@ -10,10 +12,25 @@ const keyBlock = "PRIVATE KEY"
 
 var _ = Describe("the secrets of a command line", func() {
 	const secret, login = "hunter2", "me:hunter2"
+	DescribeTable("mask the same values in commands and argument slices", func(command, want string) {
+		Expect(StripSecretsFromArgs(strings.Fields(command))).To(Equal(strings.Fields(want)))
+		Expect(StripSecretsFromCommand(command)).To(Equal(want))
+	},
+		Entry("wrapped client", "sudo /usr/bin/mysql -palpha db", "sudo /usr/bin/mysql -p**** db"),
+		Entry("hyphen and missing value", "redis-cli -a -alpha ping -a", "redis-cli -a **** ping -a"),
+		Entry("qualified names", "tool --db-pwd alpha --secret-base64 beta --api-tokens gamma --key-id id", "tool --db-pwd **** --secret-base64 **** --api-tokens **** --key-id id"),
+		Entry("assigned names", "tool --db-pwd=alpha --secret-base64=beta --api-tokens=gamma --key-id=id", "tool --db-pwd=**** --secret-base64=**** --api-tokens=**** --key-id=id"),
+		Entry("curl credentials", "sudo curl --user bob:a://b -u 123:456 --user=1:2 -u3:4", "sudo curl --user bob:**** -u 123:**** --user=1:**** -u3:****"),
+	)
 	DescribeTable("are masked", func(command, want string) {
 		Expect(StripSecretsFromCommand(command)).To(Equal(want))
 		Expect(StripSecretsFromCommand(want)).To(Equal(want), "masked again")
 	},
+		Entry("escaped and joined", `TOKEN="one\"two three" tool --password 'one'two --token one\ two end`, `TOKEN="****" tool --password '****' --token **** end`),
+		Entry("quoted arguments", `curl -u "me:alpha beta" -H 'X-Api-Key: alpha beta' x | mysql "-palpha beta" db`, `curl -u "me:****" -H 'X-Api-Key: ****' x | mysql "-p****" db`),
+		Entry("attached quoted header", `curl -H'X-Api-Key: alpha beta' --header="Authorization: alpha beta" x`, `curl -H'X-Api-Key: ****' --header="Authorization: ****" x`),
+		Entry("adjacent commands", `mysql -pfoo&&redis-cli -a -bar|ssh -p22 host`, `mysql -p****&&redis-cli -a ****|ssh -p22 host`),
+		Entry("separators", `mysql -p'one;two' -pa\|b -p"c&&d";ssh -p22 x`, `mysql -p**** -p**** -p****;ssh -p22 x`),
 		Entry("password in a URL", "psql postgres://me:hunter2@db:5432/app?sslmode=on", "psql postgres://me:****@db:5432/app?sslmode=on"),
 		Entry("password in a URL that holds @", "psql postgres://me:hun@hunter2@db/app", "psql postgres://me:****@db/app"),
 		Entry("credentials of a web URL", "git clone https://hunter2:x-oauth-basic@example.com/a.git", "git clone https://****@example.com/a.git"),
@@ -80,6 +97,9 @@ var _ = Describe("the secrets of a command line", func() {
 var _ = DescribeTable("secrets in any text", func(text, want string) {
 	Expect(StripSecrets(text)).To(Equal(want))
 },
+	Entry("shared key rules", "message npm_auth=alpha MYSQL_PWD=beta AZURE_CONNECTION_STRING=gamma", "message npm_auth=a**** MYSQL_PWD=b**** AZURE_CONNECTION_STRING=g****"),
+	Entry("escaped flag", `run --password "one\"two three" --secret one\ two end`, "run --password **** --secret **** end"),
+	Entry("joined assignment", "message TOKEN='one'two end", "message TOKEN=**** end"),
 	Entry("the password of a URL", "dial postgres://me:hunter2@db:5432/app: refused", "dial postgres://me:****@db:5432/app: refused"),
 	Entry("the user of a URL stays", "fetch https://me@example.com/a failed", "fetch https://me@example.com/a failed"),
 	Entry("a token", "cloned with ghp_0123456789abcdefghij from 10.0.0.1:443", "cloned with **** from 10.0.0.1:443"),
