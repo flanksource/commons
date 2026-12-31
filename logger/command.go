@@ -23,13 +23,16 @@ var (
 	assignmentPattern = regexp.MustCompile(`([\w.-]+)(?:(?:\\?["'])?=|\\?["']\s*:\s*|:\s+)`)
 	cookiesPattern    = regexp.MustCompile(`^[^\s"';]+(?:;\s*[^\s"';]+)*`)
 	schemePattern     = regexp.MustCompile(`(?i)^["']?(?:basic|bearer|digest|negotiate|token|apikey)\s+`)
-	bearerPattern     = regexp.MustCompile(`(?i)\b(bearer\s+)[^\s"']{8,}`)
 	// joinedHeaderPattern is a header whose value follows it at once.
 	joinedHeaderPattern = regexp.MustCompile(`((?:-H|--header)[= ]?["']?)([\w-]+):([^\s"']+)`)
-	flagPattern         = regexp.MustCompile(`^--?[A-Za-z]`)
+	// scriptPattern is a flag of a shell that takes a command line.
+	scriptPattern = regexp.MustCompile(`^-[a-z]*c$`)
+	flagPattern   = regexp.MustCompile(`^--?[A-Za-z]`)
 
 	userFlags   = []string{"-u", "--user", "--proxy-user"}
 	headerFlags = []string{"-H", "--header", "--proxy-header"}
+	// containerTools take a uid:gid by -u.
+	containerTools = []string{"docker", "docker-compose", "podman", "nerdctl", "crictl", "kubectl"}
 	// passwordFlags are the short flags by which tools take a password.
 	passwordFlags = map[string]string{"sshpass": "-p", "mongo": "-p", "mongosh": "-p", "redis-cli": "-a", "valkey-cli": "-a"}
 	mysqlPattern  = regexp.MustCompile(`^(?:mysql|mariadb)(?:dump|admin|import|check|show|slap|sh|binlog|-[a-z]+)?$`)
@@ -71,7 +74,6 @@ func stripURLPasswords(text string, users bool) string {
 // when it is quoted. Secrets are masked in full, not as by PrintableSecret.
 func StripSecretsFromCommand(line string) string {
 	line = stripURLPasswords(stripSecretShapes(line), true)
-	line = bearerPattern.ReplaceAllString(line, "${1}"+maskedSecret)
 	line = joinedHeaderPattern.ReplaceAllStringFunc(line, func(match string) string {
 		parts := joinedHeaderPattern.FindStringSubmatch(match)
 		if !secretName(parts[2], true) {
@@ -79,8 +81,10 @@ func StripSecretsFromCommand(line string) string {
 		}
 		return parts[1] + parts[2] + ": " + parts[3]
 	})
-	return stripAssignments(stripFlags(line))
+	return stripLabels(commandMask{}.line(stripBearer(line, maskWhole)), maskWhole)
 }
+
+func maskWhole(string) string { return maskedSecret }
 
 // StripSecretsFromArgs is a copy of args, which may start with the program's
 // name, with the secrets removed that StripSecretsFromCommand removes. It knows
@@ -97,76 +101,141 @@ func StripSecretsFromArgs(args []string) []string {
 type commandMask struct {
 	tool, flag, pending string
 	attached            bool
+	// depth is how many quotes hold the arguments.
+	depth int
+}
+
+// maxDepth bounds quotes within quotes; what is deeper is masked as a whole.
+const maxDepth = 24
+
+func (m commandMask) line(line string) string {
+	if m.depth++; m.depth > maxDepth {
+		return maskedSecret
+	}
+	return stripAssignments(m.stripFlags(line))
+}
+
+// nested masks a command line that an argument holds.
+func (m commandMask) nested(line string) string {
+	m.pending = ""
+	return m.line(line)
 }
 
 func (m *commandMask) argument(raw string, shell bool) string {
-	arg, quote := raw, ""
-	if shell && enclosed(raw) {
-		arg, quote = raw[1:len(raw)-1], raw[:1]
+	if !shell {
+		return m.masked(raw, "", false)
 	}
+	arg, quote := unquote(raw)
+	masked := m.masked(arg, quote, true)
+	if masked == arg {
+		return raw
+	}
+	return requote(masked, quote)
+}
+
+// masked is arg, which quote held if a shell line had one, without its secrets.
+func (m *commandMask) masked(arg, quote string, shell bool) string {
 	previous := m.pending
 	m.pending = ""
 	switch {
 	case previous != "" && (previous == m.flag || secretFlag(previous)):
-		if shell {
-			return maskValue(raw)
+		if shell && quote == "" {
+			return maskValue(arg)
 		}
 		return maskedSecret
 	case slices.Contains(userFlags, previous) && !flagPattern.MatchString(arg):
-		return quote + m.userPassword(arg) + quote
+		return m.userPassword(arg)
 	case slices.Contains(headerFlags, previous) && (!shell || quote != ""):
-		return quote + stripHeader(arg) + quote
-	case shell && previous == "-c" && quote != "":
-		return quote + StripSecretsFromCommand(arg) + quote
+		return m.stripHeader(arg)
+	case scriptPattern.MatchString(previous) && (quote != "" || !shell && strings.ContainsAny(arg, spaces)):
+		return m.nested(arg)
 	}
 
-	tool := path.Base(arg)
-	if flag, attached := passwordFlag(tool); flag != "" || tool == "curl" || tool == "docker" {
-		m.tool, m.flag, m.attached = tool, flag, attached
-	}
+	m.program(arg)
 	switch {
 	case m.attached && isAttachedPassword(arg):
-		return quote + "-p" + maskedSecret + quote
+		return "-p" + maskedSecret
 	case m.tool == "curl" && isAttachedUser(arg):
-		return quote + "-u" + m.userPassword(arg[2:]) + quote
-	case arg != "" && (arg == m.flag || secretFlag(arg) || slices.Contains(userFlags, arg) || slices.Contains(headerFlags, arg) || arg == "-c"):
+		return "-u" + m.userPassword(arg[2:])
+	case arg != "" && (arg == m.flag || secretFlag(arg) || slices.Contains(userFlags, arg) || slices.Contains(headerFlags, arg) || scriptPattern.MatchString(arg)):
 		m.pending = arg
-		return raw
+		return arg
 	}
-	return quote + m.stripArg(arg, shell, quote != "") + quote
+	return m.stripArg(arg, shell, quote != "")
+}
+
+// program notes the program that the arguments after it are for.
+func (m *commandMask) program(arg string) {
+	if strings.Contains(arg, "://") {
+		return
+	}
+	tool, _, _ := strings.Cut(path.Base(arg), ":") // an image has a tag
+	if flag, attached := passwordFlag(tool); flag != "" || tool == "curl" || slices.Contains(containerTools, tool) {
+		m.tool, m.flag, m.attached = tool, flag, attached
+	}
 }
 
 func (m commandMask) stripArg(arg string, shell, quoted bool) string {
 	if header, ok := strings.CutPrefix(arg, "-H"); ok && header != "" && !strings.HasPrefix(header, "=") && (!shell || quoted || enclosed(header)) {
-		return "-H" + stripHeader(header)
+		return "-H" + m.stripHeader(header)
 	}
 	name, value, ok := strings.Cut(arg, "=")
 	switch {
 	case !ok || strings.ContainsAny(name, " \t\n?"):
 	case slices.Contains(headerFlags, name) && (!shell || quoted || enclosed(value)):
-		return name + "=" + stripHeader(value)
+		return name + "=" + m.stripHeader(value)
 	case slices.Contains(userFlags, name):
 		return name + "=" + m.userPassword(value)
+	case shell && isAuthorization(name) && schemePattern.MatchString(value+" "):
+		// The secret is the next word: stripAssignments masks it.
 	case secretAssignment(name):
 		if shell && !quoted {
 			return name + "=" + maskValue(value)
 		}
 		return name + "=" + maskedSecret
 	}
-	if shell {
-		return arg
+	if !shell {
+		return StripSecretsFromCommand(arg)
 	}
-	return StripSecretsFromCommand(arg)
+	if quoted {
+		return m.nested(arg)
+	}
+	return m.stripQuoted(arg)
 }
 
-func stripHeader(header string) string {
+// stripQuoted masks the command lines between the quotes within an argument. In a
+// line of ps, which shows no quotes, these are what is between two apostrophes.
+func (m commandMask) stripQuoted(arg string) string {
+	var out strings.Builder
+	done := 0
+	for i := 0; i < len(arg); i++ {
+		end := closingQuote(arg[i:])
+		switch {
+		case arg[i] == '\\':
+			i++
+			continue
+		case end < 0:
+			continue
+		}
+		if inner, quote := unquote(arg[i : i+end+1]); strings.ContainsAny(inner, spaces) {
+			if masked := m.nested(inner); masked != inner {
+				out.WriteString(arg[done:i] + requote(masked, quote))
+				done = i + end + 1
+			}
+		}
+		i += end
+	}
+	return out.String() + arg[done:]
+}
+
+func (m commandMask) stripHeader(header string) string {
 	if enclosed(header) {
-		return header[:1] + stripHeader(header[1:len(header)-1]) + header[:1]
+		return header[:1] + m.stripHeader(header[1:len(header)-1]) + header[:1]
 	}
 	if name, _, ok := strings.Cut(header, ":"); ok && secretName(strings.TrimSpace(name), true) {
 		return name + ": " + maskedSecret
 	}
-	return StripSecretsFromCommand(header)
+	return m.nested(header)
 }
 
 // secretFlag reports a flag whose next argument is a secret.
@@ -197,7 +266,7 @@ func (m commandMask) userPassword(value string) string {
 		quote, value = value[:1], value[1:len(value)-1]
 	}
 	user, _, ok := strings.Cut(value, ":")
-	if !ok || m.tool == "docker" || m.tool != "curl" && strings.Contains(value, "://") {
+	if !ok || slices.Contains(containerTools, m.tool) || m.tool != "curl" && strings.Contains(value, "://") {
 		return quote + stripURLPasswords(value, true) + quote
 	}
 	return quote + user + ":" + maskedSecret + quote
@@ -234,77 +303,80 @@ func maskValue(value string) string {
 	return maskedSecret
 }
 
-func maskedBeforeQuote(s string) bool {
-	return strings.HasPrefix(s, maskedSecret+"\"") || strings.HasPrefix(s, maskedSecret+"'")
+// isAuthorization reports the name of a header whose value starts with a scheme.
+func isAuthorization(name string) bool {
+	return strings.HasSuffix(strings.ToLower(name), "authorization")
+}
+
+// alreadyMasked reports a value that was masked within its quotes, which may be
+// escaped, or that ends with those of the text around it.
+func alreadyMasked(s string) bool {
+	rest, ok := strings.CutPrefix(strings.TrimLeft(s, `\"'`), maskedSecret)
+	return ok && rest != "" && strings.IndexByte(`\"'`, rest[0]) >= 0
 }
 
 // assignedValue is the value of name that rest starts with, and the scheme
 // before it, which is no secret.
 func assignedValue(name, rest string, inURL bool) (scheme, value string) {
-	if maskedBeforeQuote(rest) {
-		return "", maskedSecret
-	}
 	if strings.HasSuffix(strings.ToLower(name), "cookie") && !strings.HasPrefix(rest, "\"") && !strings.HasPrefix(rest, "'") {
 		return "", cookiesPattern.FindString(rest)
 	}
-	if !strings.HasPrefix(rest, `"`) && !strings.HasPrefix(rest, "'") {
+	if isAuthorization(name) && !strings.HasPrefix(rest, `"`) && !strings.HasPrefix(rest, "'") {
 		scheme = schemePattern.FindString(rest)
 	}
 	value = rest[len(scheme):]
-	stops := " \t\r\n|;"
+	if alreadyMasked(value) {
+		return scheme, ""
+	}
+	stops := spaces
 	if inURL {
 		stops += "&"
 	}
 	if strings.HasPrefix(value, "\"") || strings.HasPrefix(value, "'") {
 		stops += ",}]"
 	}
-	return scheme, value[:valueEnd(value, stops)]
-}
-
-// valueEnd scans one shell word, including adjacent quoted and escaped fragments.
-func valueEnd(s, stops string) int {
-	var quote byte
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch {
-		case c == '\\' && quote != '\'' && i+1 < len(s):
-			i++
-		case quote != 0:
-			if c == quote {
-				quote = 0
-			}
-		case c == '"' || c == '\'':
-			quote = c
-		case strings.IndexByte(stops, c) >= 0 || c == '&' && strings.HasPrefix(s[i:], "&&"):
-			return i
-		}
+	if opensQuote(value) {
+		return scheme, value
 	}
-	return len(s)
+	return scheme, value[:scanWord(value, stops).end]
 }
 
-func enclosed(s string) bool {
-	return len(s) >= 2 && (s[0] == '"' || s[0] == '\'') && s[len(s)-1] == s[0]
+// opens reports that the secret in the word that line starts with is in a quote
+// that nothing closes.
+func (m commandMask) opens(line, word string) bool {
+	name, _, assigned := strings.Cut(word, "=")
+	switch {
+	case m.pending != "" && !scriptPattern.MatchString(m.pending):
+		return opensQuote(line)
+	case m.attached && isAttachedPassword(word), m.tool == "curl" && isAttachedUser(word):
+		return opensQuote(line[2:])
+	case assigned && (secretAssignment(name) || slices.Contains(userFlags, name) || slices.Contains(headerFlags, name)):
+		return opensQuote(line[len(name)+1:])
+	}
+	return false
 }
 
-func stripFlags(line string) string {
+func (m commandMask) stripFlags(line string) string {
 	var out strings.Builder
-	var state commandMask
 	for len(line) > 0 {
-		end := valueEnd(line, " \t\r\n|;")
-		if end > 0 {
-			out.WriteString(state.argument(line[:end], true))
-			line = line[end:]
+		if n := max(separator(line), len(line)-len(strings.TrimLeft(line, spaces))); n > 0 {
+			if strings.ContainsAny(line[:n], "|;&\n") {
+				m = commandMask{depth: m.depth}
+			}
+			out.WriteString(line[:n])
+			line = line[n:]
 			continue
 		}
-		if strings.HasPrefix(line, "&&") {
-			out.WriteByte(line[0])
-			line = line[1:]
+		found := scanWord(line, spaces)
+		if m.opens(line, line[:found.end]) {
+			found = word{end: len(line)}
 		}
-		if strings.ContainsRune("|;\n&", rune(line[0])) {
-			state = commandMask{}
+		out.WriteString(m.argument(line[:found.end], true))
+		if found.after > 0 {
+			m = commandMask{depth: m.depth}
+			m.program(line[found.after:found.end])
 		}
-		out.WriteByte(line[0])
-		line = line[1:]
+		line = line[found.end:]
 	}
 	return out.String()
 }

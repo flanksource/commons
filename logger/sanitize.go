@@ -87,7 +87,7 @@ func isNonSensitiveKey(v string) bool {
 
 var inlineAuthorizationPattern = regexp.MustCompile(`(?i)\b(authorization)(\s*[:=]\s*)([A-Za-z]+)\s+([^\s,;]+)`)
 
-var inlineKeyValuePattern = regexp.MustCompile(`([\w.-]+)["']?\s*[:=]\s*`)
+var inlineKeyValuePattern = regexp.MustCompile(`([\w.-]+)["']?\s*(?:=>|[:=])\s*`)
 var secretFlagPattern = regexp.MustCompile(`(?i)--(?:password|token|secret|api-key)(?:=|\s+)`)
 var cookiePattern = regexp.MustCompile(`(?i)(\bcookie\s*:\s*)[^\s"';]+(?:;\s*[^\s"';]+)*`)
 
@@ -247,7 +247,7 @@ func StripSecrets(text string, extraKeys ...string) string {
 		}
 		lines[i] = redactInlineSecrets(line, extraKeys)
 	}
-	return strings.Join(lines, "\n")
+	return stripLabels(stripBearer(strings.Join(lines, "\n"), redactSecretLiteral), redactSecretLiteral)
 }
 
 // matchesSensitiveKey reports whether key is sensitive, either by the built-in
@@ -293,6 +293,9 @@ func redactSensitiveLine(line string, extraKeys []string) (string, bool) {
 		return "", false
 	}
 
+	if strings.HasPrefix(line[idx:], "=>") {
+		idx++
+	}
 	rest := line[idx+1:]
 	trimmed := strings.TrimLeft(rest, " \t")
 	spaces := rest[:len(rest)-len(trimmed)]
@@ -313,6 +316,24 @@ func splitSecretValue(s string) (value, suffix string) {
 	}
 	end := valueEnd(s, stops)
 	return strings.TrimRight(s[:end], " \t"), s[end:]
+}
+
+// valueEnd is where the value ends that s starts with, in a text that may itself be
+// in quotes: only those that the value starts with are its own.
+func valueEnd(s, stops string) int {
+	if opensQuote(s) {
+		return len(s)
+	}
+	for i := closingQuote(s) + 1; i < len(s); i++ {
+		n := separator(s[i:])
+		switch {
+		case strings.IndexByte(stops+`"'`, s[i]) >= 0, endsCommand(s[i:], n):
+			return i
+		case s[i] == '\\' && i+1 < len(s) && s[i+1] != '"' && s[i+1] != '\'':
+			i++
+		}
+	}
+	return len(s)
 }
 
 func redactSecretLiteral(s string) string {
@@ -350,12 +371,19 @@ func redactValues(text string, pattern *regexp.Regexp, extraKeys []string) strin
 		out.WriteString(text[:match[1]])
 		rest := text[match[1]:]
 		if pattern == secretFlagPattern {
-			end := valueEnd(rest, " \t\r\n|;")
+			end := valueEnd(rest, spaces)
 			out.WriteString(maskedSecret)
 			text = rest[end:]
 			continue
 		}
-		if matchesSensitiveKey(text[match[2]:match[3]], extraKeys) && !maskedBeforeQuote(rest) {
+		key := text[match[2]:match[3]]
+		// PWD is the shell's folder.
+		if matchesSensitiveKey(key, extraKeys) && (!strings.EqualFold(key, "pwd") || !strings.HasPrefix(rest, "/")) {
+			if isAuthorization(key) {
+				scheme := schemePattern.FindString(rest)
+				out.WriteString(scheme)
+				rest = rest[len(scheme):]
+			}
 			end := valueEnd(rest, " \t\r\n,;&}]")
 			out.WriteString(redactSecretLiteral(rest[:end]))
 			rest = rest[end:]
